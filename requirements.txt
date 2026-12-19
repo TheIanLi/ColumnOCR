@@ -1,0 +1,23 @@
+# Core components. Install the CPU build of onnxruntime.
+rapidocr==3.10.1
+PySide6_Essentials==6.12.1
+onnxruntime==1.32.0
+opencv-python-headless==5.1.0.95
+numpy==2.5.5
+pillow==13.0.0
+openpyxl==3.1.5
+pdfplumber==0.11.11
+pdfminer.six==20260107
+pypdf==7.4.1
+pypdfium2==5.15.2
+PyYAML==6.0.5
+requests==2.34.2
+tqdm==4.70.2
+colorlog==6.12.0
+omegaconf==2.4.0
+shapely==2.2.0
+pyclipper==1.4.0
+psutil==7.2.2
+# Install these separately after the core dependencies above:
+#   rapid-layout==1.2.1 --no-deps
+#   rapid-table==3.0.2 --no-deps
