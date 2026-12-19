@@ -2,7 +2,13 @@
 
 一款本地离线表格识别与校对桌面工具。把 PDF、扫描件、图片或剪贴板截图放进窗口，识别为可编辑表格，对照原图修改后即可按列复制、复制选区或整表，或导出为纯文本格式的 Excel（`.xlsx`）。
 
-本仓库**仅以源码形式开源**，不提供安装包或预打包发行版；需在本地安装 Python 依赖并单独下载离线模型后运行。
+## Windows 10 / 11（64 位）
+
+**[下载安装包 · v0.2.0](https://github.com/TheIanLi/ColumnOCR/releases/download/v0.2.0/ColumnOCR-0.2.0-Setup-x64.exe)** · [发布说明与校验值](https://github.com/TheIanLi/ColumnOCR/releases/tag/v0.2.0)
+
+下载 `.exe`，双击安装，从开始菜单打开「列摘」。安装包已包含识别模型，无需安装 Python 或自行下载模型。安装程序未做代码签名，Windows 可能提示“未知发布者”。
+
+如缺少 `VCRUNTIME140` 或 `MSVCP140` 等组件，请先安装 [微软 Visual C++ x64 运行库](https://aka.ms/vc14/vc_redist.x64.exe)。
 
 ## 为什么做列摘
 
@@ -27,7 +33,7 @@
 - **文字识别**：基于 `RapidOCR` + CPU 版 `ONNX Runtime`，使用 `PP-OCRv6 Small` 检测与识别模型。
 - **界面与安全护栏**：基于 `PySide6`（`PySide6_Essentials`）；低置信度单元格浅黄提示，支持直接编辑；检测到严重结构异常时会限制整表复制与导出，可改用「手动框选」局部重新识别；导出使用 `openpyxl` 按纯文本写入并避免覆盖已有文件。
 
-## 环境准备与运行
+## 从源码运行（使用安装包可跳过）
 
 推荐使用 **Python 3.12** 与独立虚拟环境。
 
