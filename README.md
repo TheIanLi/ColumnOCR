@@ -111,5 +111,5 @@ python -m unittest discover -s tests -v
 
 ## 许可协议与第三方说明
 
-- 本项目源码采用 **GNU General Public License v3.0 only（`GPL-3.0-only`）** 许可，全文见 [LICENSE](LICENSE)。分发或修改本项目源码时请遵守 GPL-3.0 的相应条款。
-- 本项目所依赖的第三方 Python 库以及单独下载的预训练 ONNX 模型权重，均由各自上游项目提供并**保留其各自的许可协议**，不因本项目采用 `GPL-3.0-only` 而改变其原有许可。模型来源与许可概览见 [models/README.md](models/README.md)；使用或再分发时请自行核对并遵守各上游项目的许可条款。
+- 本项目自身源码采用 **MIT License**，允许使用、修改、商用和闭源分发。复制或分发本软件或其实质性部分时，请保留版权声明和许可声明。全文见 [LICENSE](LICENSE)。
+- 本项目所依赖的第三方 Python 库以及单独下载的预训练 ONNX 模型权重，均由各自上游项目提供并**保留其各自的许可协议**，不因本项目采用 `MIT` 而改变其原有许可。模型来源与许可概览见 [models/README.md](models/README.md)；使用或再分发时请自行核对并遵守各上游项目的许可条款。

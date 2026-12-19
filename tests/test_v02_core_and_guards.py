@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """v0.2 核心可靠性、防覆盖、原生 PDF 与无框线交叉验证反例回归测试（完全离线）。"""
 
 from __future__ import annotations

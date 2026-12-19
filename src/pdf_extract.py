@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """PDF integrity verification, text-layer inspection, and raw image extraction."""
 
 from __future__ import annotations

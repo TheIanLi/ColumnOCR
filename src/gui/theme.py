@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """列摘 v0.2 现代克制浅色 Windows 办公风主题样式与矢量图标。"""
 
 from __future__ import annotations

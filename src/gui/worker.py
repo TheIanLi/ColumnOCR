@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """后台整表识别线程管理：单引擎复用、任务令牌隔离与协作式取消。"""
 
 from __future__ import annotations

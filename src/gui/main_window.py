@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """列摘 v0.2 主窗口：拖入/粘贴即自动整表识别，左侧原图对照，右侧类 Excel 表格编辑与复制导出。"""
 
 from __future__ import annotations

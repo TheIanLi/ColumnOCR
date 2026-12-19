@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """无框线/弱框线表格识别：坐标聚类、懒加载 RapidLayout + SLANet-plus 置信度回填与严格交叉验证。"""
 
 from __future__ import annotations

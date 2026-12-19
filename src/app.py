@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """列摘（Column OCR）v0.2 桌面程序入口。"""
 
 from __future__ import annotations

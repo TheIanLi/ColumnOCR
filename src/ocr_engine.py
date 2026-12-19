@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """精简后的离线 CPU OCR 引擎封装（RapidOCR + ONNX Runtime + PP-OCRv6 Small）。"""
 
 from __future__ import annotations

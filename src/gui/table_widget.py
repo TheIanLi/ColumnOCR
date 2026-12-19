@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """右侧类 Excel 可编辑表格组件：一键列复制、选区 Ctrl+C、原地编辑、浅黄低置信度提示与原图单格放大对照。"""
 
 from __future__ import annotations

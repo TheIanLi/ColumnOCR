@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """v0.2 GUI 三项缺陷回归测试（纯虚构数据 + 模拟慢任务，完全离线，Qt offscreen）。"""
 
 from __future__ import annotations

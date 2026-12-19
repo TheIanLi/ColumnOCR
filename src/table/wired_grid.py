@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """有线表格网格拓扑检测、缺边恢复、内部断线防护与全页独立结构校验。"""
 
 from __future__ import annotations

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """Download the public ONNX models used by ColumnOCR and verify their SHA-256."""
 from __future__ import annotations
 

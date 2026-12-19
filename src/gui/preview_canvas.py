@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """左侧原图预览组件：支持缩放、平移、适应窗口、自动表框/单元格定位高亮及备用手动框选。"""
 
 from __future__ import annotations

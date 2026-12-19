@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """列摘 v0.2 统一离线整表识别引擎（Arch B：原生 PDF + 有线网格 + 懒加载无框线 DL + 交叉校验）。"""
 
 from __future__ import annotations

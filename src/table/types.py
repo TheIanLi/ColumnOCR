@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """可编辑整表数据模型、安全剪贴板纯文本格式化、原子防覆盖 Excel 导出与中文提示映射。"""
 
 from __future__ import annotations

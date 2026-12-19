@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """精简后的非生成式图像预处理：仅保留倾斜校正。"""
 
 from __future__ import annotations

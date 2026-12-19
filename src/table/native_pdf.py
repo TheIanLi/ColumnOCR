@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """原生电子 PDF 表格提取路径（pdfplumber + 扫描件/隐藏OCR拦截 + 合并单元格还原 + 多表提示）。"""
 
 from __future__ import annotations

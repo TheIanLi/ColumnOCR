@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """列摘 v0.2 自动整表识别引擎与表格数据模型。"""
 
 from .engine import TableRecognitionEngine, TaskCancelledError

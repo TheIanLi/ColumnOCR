@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: MIT
 """列摘 v0.2 桌面 GUI 包。"""
 
 from .main_window import ColumnOcrWindow
