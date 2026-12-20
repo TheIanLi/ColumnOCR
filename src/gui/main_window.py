@@ -55,6 +55,8 @@ class LoadedSource:
 class ColumnOcrWindow(QMainWindow):
     """列摘 v0.3 桌面主窗口（默认表格识别，支持切换纯文字提取）。"""
 
+    _DEFAULT_STATUS_TEXT = "本地离线识别 · 仅在本机处理"
+
     def __init__(self, engine: Optional[TableRecognitionEngine] = None, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("列摘 · 离线表格与文字识别工具")
@@ -132,7 +134,7 @@ class ColumnOcrWindow(QMainWindow):
         sl.setContentsMargins(14, 0, 14, 0)
         sl.setSpacing(12)
 
-        self._status_lbl = QLabel("本地离线识别 · 文件不会上传")
+        self._status_lbl = QLabel(self._DEFAULT_STATUS_TEXT)
         self._status_lbl.setStyleSheet("color: #475569; font-size: 12px; background: transparent;")
         sl.addWidget(self._status_lbl, 1)
 
@@ -235,10 +237,16 @@ class ColumnOcrWindow(QMainWindow):
         top_bar.setObjectName("TopBar")
         top_bar.setFixedHeight(50)
         tl = QHBoxLayout(top_bar)
-        tl.setContentsMargins(12, 6, 12, 6)
-        tl.setSpacing(8)
+        tl.setContentsMargins(10, 6, 10, 6)
+        tl.setSpacing(6)
 
-        self._open_btn = QPushButton("打开文件")
+        self._back_home_btn = QPushButton("← 返回首页")
+        self._back_home_btn.setToolTip("清空当前识别结果，返回首页，不会删除原文件")
+        self._back_home_btn.clicked.connect(lambda _checked=False: self.return_to_home())
+        tl.addWidget(self._back_home_btn)
+
+        self._open_btn = QPushButton("打开新文件")
+        self._open_btn.setToolTip("选择新的图片或 PDF 文件（保持当前识别模式）")
         self._open_btn.clicked.connect(lambda _checked=False: self.choose_file_dialog())
         tl.addWidget(self._open_btn)
 
@@ -439,6 +447,28 @@ class ColumnOcrWindow(QMainWindow):
         self._splitter.setStretchFactor(1, 6)
         vl.addWidget(self._splitter, 1)
 
+        # ---- 识别完成后的底部轻引导条（两模式统一，独立于状态栏与警告横幅） ----
+        self._next_step_bar = QFrame()
+        self._next_step_bar.setObjectName("NextStepBar")
+        nsl = QHBoxLayout(self._next_step_bar)
+        nsl.setContentsMargins(12, 5, 12, 5)
+        nsl.setSpacing(8)
+
+        self._next_open_btn = QPushButton("打开新文件")
+        self._next_open_btn.setObjectName("InlineActionBtn")
+        self._next_open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._next_open_btn.setToolTip("选择新的图片或 PDF 文件（保持当前识别模式）")
+        self._next_open_btn.clicked.connect(lambda _checked=False: self.choose_file_dialog())
+        nsl.addWidget(self._next_open_btn)
+
+        self._next_step_lbl = QLabel("也可直接拖入图片、PDF，或按 Ctrl+V 粘贴截图继续识别")
+        self._next_step_lbl.setWordWrap(True)
+        self._next_step_lbl.setStyleSheet("color: #475569; font-size: 12px; background: transparent;")
+        nsl.addWidget(self._next_step_lbl, 1)
+
+        self._next_step_bar.setVisible(False)
+        vl.addWidget(self._next_step_bar)
+
         return page
 
     def _setup_shortcuts(self) -> None:
@@ -501,6 +531,34 @@ class ColumnOcrWindow(QMainWindow):
         self._text_pane.clear_text()
         self._canvas.set_table_bbox(None)
         self._canvas.highlight_cell_bbox(None)
+
+    def return_to_home(self) -> bool:
+        """清空当前任务、预览、PDF/ROI 与识别结果并返回初始首页；有未保存编辑时先确认。"""
+        if self._closing:
+            return False
+        if not self._confirm_discard_edits_if_needed():
+            return False
+
+        self.cancel_recognition()
+        self._source = None
+        self._clear_all_results()
+        self._canvas.clear_preview()
+        self._table_pane.table.clearFocus()
+        self._text_pane.editor.clearFocus()
+        self._file_name_lbl.setText("原图预览")
+        if self._toggle_preview_btn.isChecked():
+            self._toggle_preview_btn.setChecked(False)
+        self._page_nav.setVisible(False)
+        self._page_lbl.setText("第 1/1 页")
+        self._prev_page_btn.setEnabled(False)
+        self._next_page_btn.setEnabled(False)
+
+        self.setWindowTitle("列摘 · 离线表格与文字识别工具")
+        self._stack.setCurrentIndex(0)
+        self._sync_mode_ui()
+        self._refresh_banners_and_controls()
+        self._show_status(self._DEFAULT_STATUS_TEXT)
+        return True
 
     def set_mode(self, mode: str, *, auto_recognize: bool = True) -> bool:
         """在表格识别（默认）与纯文字提取间切换；已编辑内容切换前必须确认。"""
@@ -814,7 +872,7 @@ class ColumnOcrWindow(QMainWindow):
         self._toggle_preview_btn.setText("显示原图" if hidden else "隐藏原图")
 
     def _on_worker_progress(self, task_id: int, msg: str) -> None:
-        if self._closing or task_id != self._current_task_id:
+        if self._closing or task_id != self._current_task_id or self._source is None:
             return
         self._progress_lbl.setText(msg)
 
@@ -856,7 +914,7 @@ class ColumnOcrWindow(QMainWindow):
         self._show_status(f"识别完成，共 {doc.rows_n} 行 × {doc.cols_n} 列（耗时 {doc.elapsed_sec:.1f} 秒）")
 
     def _on_worker_failed(self, task_id: int, err_msg: str) -> None:
-        if self._closing or task_id != self._current_task_id:
+        if self._closing or task_id != self._current_task_id or self._source is None:
             return
         self._is_running = False
         self._progress_row.setVisible(False)
@@ -874,7 +932,7 @@ class ColumnOcrWindow(QMainWindow):
         self._refresh_banners_and_controls()
 
     def _on_worker_cancelled(self, task_id: int) -> None:
-        if self._closing or task_id != self._current_task_id:
+        if self._closing or task_id != self._current_task_id or self._source is None:
             return
         self._is_running = False
         self._progress_row.setVisible(False)
@@ -933,19 +991,13 @@ class ColumnOcrWindow(QMainWindow):
                 QMessageBox.warning(self, "表格结构异常", "当前表格结构存在明显异常，请先使用「手动框选」重新识别。")
             return False
         assert self._doc is not None
-        ok = self._table_pane.copy_whole_table(interactive=interactive)
-        if ok:
-            self._doc.mark_saved()
-        return ok
+        return self._table_pane.copy_whole_table(interactive=interactive)
 
     def copy_column(self, col_idx: int, *, skip_header: Optional[bool] = None, interactive: bool = True) -> bool:
         if not self._can_output_current_doc():
             return False
         assert self._doc is not None
-        ok = self._table_pane.copy_column(col_idx, skip_header=skip_header, interactive=interactive)
-        if ok:
-            self._doc.mark_saved()
-        return ok
+        return self._table_pane.copy_column(col_idx, skip_header=skip_header, interactive=interactive)
 
     def copy_selection(self, *, interactive: bool = True) -> bool:
         if not self._can_output_current_doc():
@@ -1049,7 +1101,9 @@ class ColumnOcrWindow(QMainWindow):
                 self._home_paste_btn,
                 self._home_table_mode_btn,
                 self._home_text_mode_btn,
+                self._back_home_btn,
                 self._open_btn,
+                self._next_open_btn,
                 self._paste_btn,
                 self._ws_table_mode_btn,
                 self._ws_text_mode_btn,
@@ -1065,6 +1119,7 @@ class ColumnOcrWindow(QMainWindow):
                 self._err_roi_btn,
             ):
                 btn.setEnabled(False)
+            self._next_step_bar.setVisible(False)
             self._table_pane.set_output_enabled(False)
             self._table_pane.setEnabled(False)
             self._text_pane.set_output_enabled(False)
@@ -1075,16 +1130,24 @@ class ColumnOcrWindow(QMainWindow):
         can_output = self._can_output_current_doc()
         can_text_all = self._can_copy_all_text()
         can_text_sel = self._can_copy_text_selection()
+        show_next_bar = (
+            has_src
+            and not self._is_running
+            and (self._doc is not None or self._text_doc is not None or self._last_error_msg is not None)
+        )
 
         self._home_open_btn.setEnabled(True)
         self._home_paste_btn.setEnabled(True)
         self._home_table_mode_btn.setEnabled(True)
         self._home_text_mode_btn.setEnabled(True)
+        self._back_home_btn.setEnabled(True)
         self._open_btn.setEnabled(True)
+        self._next_open_btn.setEnabled(True)
         self._paste_btn.setEnabled(True)
         self._ws_table_mode_btn.setEnabled(True)
         self._ws_text_mode_btn.setEnabled(True)
         self._rerun_btn.setEnabled(has_src)
+        self._next_step_bar.setVisible(show_next_bar)
         if self._is_running:
             self._rerun_btn.setText("取消识别")
             self._rerun_btn.setObjectName("DangerBtn")

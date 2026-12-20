@@ -385,6 +385,7 @@ class EditableTablePane(QWidget):
             if interactive:
                 QMessageBox.warning(self, "复制失败", "剪贴板可能被其他程序占用，请稍后重试。")
             return False
+        self._doc.mark_saved()
         self.copyFeedback.emit(f"已复制整张表格（{rn} 行 × {cn} 列），可直接 Ctrl+V 粘贴到 WPS / Excel")
         return True
 

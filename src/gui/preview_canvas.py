@@ -55,6 +55,19 @@ class PreviewCanvas(QGraphicsView):
         self._scene.setSceneRect(0, 0, self._img_w, self._img_h)
         self.fit_to_view()
 
+    def clear_preview(self) -> None:
+        """清空预览原图、所有叠加框与手动框选状态。"""
+        self.set_roi_mode(False)
+        self._scene.clear()
+        self._pixmap_item = None
+        self._table_box_item = None
+        self._focus_box_item = None
+        self._roi_rect_item = None
+        self._img_w = 0
+        self._img_h = 0
+        self._scene.setSceneRect(0, 0, 0, 0)
+        self.resetTransform()
+
     def fit_to_view(self) -> None:
         if self._pixmap_item is None or self._img_w <= 0 or self._img_h <= 0:
             return

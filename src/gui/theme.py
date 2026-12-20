@@ -54,6 +54,17 @@ QFrame#TopBar {
     background-color: #FFFFFF;
     border-bottom: 1px solid #E2E8F0;
 }
+QFrame#TopBar QPushButton {
+    padding: 4px 9px;
+}
+QFrame#TopBar QPushButton#ModeSegBtn {
+    padding: 4px 10px;
+}
+
+QFrame#NextStepBar {
+    background-color: #F8FAFC;
+    border-top: 1px solid #E2E8F0;
+}
 
 QFrame#DropZoneCard {
     background-color: #FFFFFF;
@@ -174,6 +185,27 @@ QPushButton#ColCopyBtn:hover {
     background-color: #2563EB;
     color: #FFFFFF;
     border-color: #2563EB;
+}
+
+QPushButton#InlineActionBtn {
+    background-color: #FFFFFF;
+    color: #1D4ED8;
+    border: 1px solid #BFDBFE;
+    border-radius: 5px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 18px;
+}
+QPushButton#InlineActionBtn:hover {
+    background-color: #EFF6FF;
+    border-color: #3B82F6;
+}
+QPushButton#InlineActionBtn:disabled {
+    background-color: #F8FAFC;
+    color: #94A3B8;
+    border-color: #E2E8F0;
+    font-weight: 500;
 }
 
 QTableWidget {

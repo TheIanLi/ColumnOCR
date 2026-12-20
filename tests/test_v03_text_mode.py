@@ -22,7 +22,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QDropEvent, QImage, QTextCursor
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox, QPushButton
 
 from src.gui.main_window import ColumnOcrWindow
 from src.gui.worker import MODE_TABLE, MODE_TEXT
@@ -630,6 +630,278 @@ print(f"OK text_close ticks={len(ticks)}")
         self.assertIn("007", out_lines[2])
         self.assertIn("Alpha Beta Gamma", out_lines[3])
         self.assertIn("0099", out_lines[3])
+
+    def test_09_return_to_home_clears_state_guards_edits_and_blocks_stale_workers(self) -> None:
+        """左上「← 返回首页」清空任务/预览/PDF/ROI/结果，未保存编辑需确认，旧 worker 绝不污染。"""
+        fake_cb = _FakeClipboard()
+        table_started = threading.Event()
+        table_release = threading.Event()
+        text_started = threading.Event()
+        text_release = threading.Event()
+        slow_flags = {"table": False, "text_fail": False}
+
+        def _table_handler(idx, _roi, _cc, _prog):
+            if slow_flags["table"]:
+                table_started.set()
+                table_release.wait(timeout=5.0)
+                return _make_table_doc(tag="滞后旧表格")
+            return _make_table_doc(tag=f"t{idx}")
+
+        def _text_handler(idx, _roi, _cc, _prog):
+            if slow_flags["text_fail"]:
+                text_started.set()
+                text_release.wait(timeout=5.0)
+                raise RuntimeError("滞后旧文字异常")
+            return _make_text_doc(f"文字结果 v{idx}\n编号：00123")
+
+        engine = _DualModeFakeEngine(table_handler=_table_handler, text_handler=_text_handler)
+        with patch.object(QApplication, "clipboard", return_value=fake_cb):
+            win = ColumnOcrWindow(engine=engine)
+            try:
+                # 1) 文案、tooltip 与控件约束：左上「← 返回首页」、无「上传」、无额外清除按钮
+                self.assertEqual(win._back_home_btn.text(), "← 返回首页")
+                self.assertEqual(
+                    win._back_home_btn.toolTip(),
+                    "清空当前识别结果，返回首页，不会删除原文件",
+                )
+                top_bar = win._back_home_btn.parentWidget()
+                assert top_bar is not None and top_bar.layout() is not None
+                self.assertIs(top_bar.layout().itemAt(0).widget(), win._back_home_btn)
+                all_btns = win.findChildren(QPushButton)
+                self.assertFalse(any("清除" in b.text() or "清空" in b.text() for b in all_btns))
+                all_texts = [w.text() for w in win.findChildren(QLabel)] + [b.text() for b in all_btns]
+                self.assertFalse(any("上传" in t for t in all_texts))
+
+                # 2) 表格模式：多页 PDF + ROI + 隐藏原图，无编辑直接返回并彻底清空
+                with tempfile.TemporaryDirectory() as td:
+                    pdf_path = Path(td) / "fictional_home_reset.pdf"
+                    _make_two_page_fictional_pdf(pdf_path)
+                    self.assertTrue(win.load_file(pdf_path, page_index=0, auto_recognize=True))
+                    self.assertTrue(_pump_until(lambda: win._doc is not None and not win._is_running))
+                    win._next_page_btn.click()
+                    self.assertTrue(_pump_until(lambda: win._source is not None and win._source.page_index == 1 and not win._is_running))
+                    win._canvas.manualRoiSelected.emit([10, 10, 180, 120])
+                    self.assertTrue(_pump_until(lambda: win._last_manual_roi == [10, 10, 180, 120] and not win._is_running))
+                    win._toggle_preview_btn.setChecked(True)
+                    self.app.processEvents()
+
+                    with patch.object(QMessageBox, "warning") as mock_warn:
+                        win._back_home_btn.click()
+                        self.app.processEvents()
+                        self.assertEqual(mock_warn.call_count, 0)
+
+                    self.assertEqual(win._stack.currentIndex(), 0)
+                    self.assertIsNone(win._source)
+                    self.assertIsNone(win._doc)
+                    self.assertIsNone(win._text_doc)
+                    self.assertIsNone(win._last_manual_roi)
+                    self.assertEqual(win._canvas.image_size, (0, 0))
+                    self.assertTrue(win._page_nav.isHidden())
+                    self.assertFalse(win._toggle_preview_btn.isChecked())
+                    self.assertTrue(win._next_step_bar.isHidden())
+                    self.assertEqual(win._summary_lbl.text(), "")
+                    self.assertEqual(win.windowTitle(), "列摘 · 离线表格与文字识别工具")
+
+                # 3) 复制其他列不解除保护，复制整表后直接返回
+                win.load_bgr_image(_fake_image(), display_name="编辑保护表.png", auto_recognize=True)
+                self.assertTrue(_pump_until(lambda: win._doc is not None and not win._is_running))
+                win._table_pane.table.item(1, 1).setText("待保存改动")
+                self.app.processEvents()
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_no:
+                    win._back_home_btn.click()
+                    self.app.processEvents()
+                    self.assertEqual(mock_no.call_count, 1)
+                self.assertEqual(win._stack.currentIndex(), 1)
+                self.assertEqual(win._doc.grid[1][1], "待保存改动")
+
+                win._table_pane._col_buttons[0].click()
+                self.assertTrue(win._doc.has_unsaved_edits())
+                self.assertTrue(win.copy_column(0, interactive=False))
+                self.assertTrue(win._doc.has_unsaved_edits())
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No):
+                    self.assertFalse(win.return_to_home())
+                self.assertEqual(win._doc.grid[1][1], "待保存改动")
+                self.assertTrue(win._table_pane.copy_whole_table(interactive=False))
+                self.app.processEvents()
+                self.assertFalse(win._doc.has_unsaved_edits())
+                with patch.object(QMessageBox, "warning") as mock_warn:
+                    win._back_home_btn.click()
+                    self.app.processEvents()
+                    self.assertEqual(mock_warn.call_count, 0)
+                self.assertEqual(win._stack.currentIndex(), 0)
+
+                # 4) 纯文字模式有编辑未复制 -> 取消保留，确认返回并清空（保留文字模式）
+                win.set_mode(MODE_TEXT, auto_recognize=False)
+                win.load_bgr_image(_fake_image(), display_name="编辑保护文.png", auto_recognize=True)
+                self.assertTrue(_pump_until(lambda: win._text_doc is not None and not win._is_running))
+                win._text_pane.editor.setPlainText("手动校对文本 001")
+                self.app.processEvents()
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_no:
+                    win._back_home_btn.click()
+                    self.app.processEvents()
+                    self.assertEqual(mock_no.call_count, 1)
+                self.assertEqual(win._stack.currentIndex(), 1)
+                self.assertEqual(win._text_pane.current_text(), "手动校对文本 001")
+
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes) as mock_yes:
+                    win._back_home_btn.click()
+                    self.app.processEvents()
+                    self.assertEqual(mock_yes.call_count, 1)
+                self.assertEqual(win._stack.currentIndex(), 0)
+                self.assertEqual(win.mode, MODE_TEXT)
+                self.assertIsNone(win._source)
+                self.assertIsNone(win._text_doc)
+                self.assertEqual(win._text_pane.current_text(), "")
+
+                # 5) 旧 worker 防污染：表格慢任务返回成功 & 文字慢任务抛出异常，返回首页后均不得污染
+                win.set_mode(MODE_TABLE, auto_recognize=False)
+                slow_flags["table"] = True
+                win.load_bgr_image(_fake_image(), display_name="慢表.png", auto_recognize=True)
+                self.assertTrue(table_started.wait(timeout=2.0))
+                self.assertTrue(win.return_to_home())
+                table_release.set()
+                self.assertTrue(_pump_until(lambda: not win._retired_workers))
+                self.assertEqual(win._stack.currentIndex(), 0)
+                self.assertIsNone(win._source)
+                self.assertIsNone(win._doc)
+                self.assertTrue(win._next_step_bar.isHidden())
+                self.assertEqual(win._summary_lbl.text(), "")
+
+                win.set_mode(MODE_TEXT, auto_recognize=False)
+                slow_flags["text_fail"] = True
+                win.load_bgr_image(_fake_image(), display_name="慢文异常.png", auto_recognize=True)
+                self.assertTrue(text_started.wait(timeout=2.0))
+                self.assertTrue(win.return_to_home())
+                text_release.set()
+                self.assertTrue(_pump_until(lambda: not win._retired_workers))
+                self.assertEqual(win._stack.currentIndex(), 0)
+                self.assertIsNone(win._source)
+                self.assertIsNone(win._text_doc)
+                self.assertIsNone(win._last_error_msg)
+                self.assertTrue(win._error_banner.isHidden())
+                self.assertTrue(win._next_step_bar.isHidden())
+            finally:
+                table_release.set()
+                text_release.set()
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
+                    win.close()
+                _pump_until(lambda: not win._all_workers())
+
+    def test_10_open_new_file_preserves_mode_cancel_keeps_state_and_next_step_bar(self) -> None:
+        """工作区「打开新文件」保留模式、取消文件框保原态；完成后底部引导条双模式统一且不遮挡不挤。"""
+        fake_cb = _FakeClipboard()
+        def fresh_result(idx, _roi, _cc, _prog):
+            doc = _make_table_doc(tag="含提示")
+            doc.cells[4].uncertain = True
+            doc.structural_warnings = ["borderless_local_cell_conflicts"]
+            return doc
+
+        engine = _DualModeFakeEngine(
+            table_handler=fresh_result,
+            text_handler=lambda idx, _roi, _cc, _prog: _make_text_doc(f"文字任务 {idx}\n编号：0099"),
+        )
+        with patch.object(QApplication, "clipboard", return_value=fake_cb):
+            win = ColumnOcrWindow(engine=engine)
+            try:
+                win.resize(960, 620)
+                win.show()
+                self.app.processEvents()
+
+                self.assertEqual(win._open_btn.text(), "打开新文件")
+                self.assertEqual(win._next_open_btn.text(), "打开新文件")
+                self.assertIn("拖入图片、PDF", win._next_step_lbl.text())
+                self.assertIn("Ctrl+V", win._next_step_lbl.text())
+
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    img1 = root / "doc_a.png"
+                    img2 = root / "doc_b.png"
+                    pdf2 = root / "multi_2p.pdf"
+                    cv2.imwrite(str(img1), _fake_image(245))
+                    cv2.imwrite(str(img2), _fake_image(235))
+                    _make_two_page_fictional_pdf(pdf2)
+
+                    # 1) 表格模式识别完成（含浅黄疑点提示与浅蓝结构提醒）：底部引导条可见且不遮挡警告和状态栏
+                    self.assertTrue(win.load_file(img1, auto_recognize=True))
+                    self.assertTrue(_pump_until(lambda: win._doc is not None and not win._is_running))
+                    self.app.processEvents()
+
+                    self.assertFalse(win._next_step_bar.isHidden())
+                    self.assertFalse(win._hint_banner.isHidden())
+                    self.assertFalse(win._info_banner.isHidden())
+                    # 小屏 960x620 下顶部与底部布局不越界、引导条不遮挡警告横幅与状态栏
+                    self.assertLessEqual(win._export_btn.geometry().right(), win._open_btn.parentWidget().width())
+                    self.assertLess(
+                        win._info_banner.mapTo(win, win._info_banner.rect().bottomLeft()).y(),
+                        win._next_step_bar.mapTo(win, win._next_step_bar.rect().topLeft()).y(),
+                    )
+                    self.assertLessEqual(
+                        win._next_step_bar.mapTo(win, win._next_step_bar.rect().bottomLeft()).y(),
+                        win._status_lbl.parentWidget().mapTo(win, win._status_lbl.parentWidget().rect().topLeft()).y(),
+                    )
+
+                    # 2) 编辑单元格后取消文件对话框 -> 保留原模式、原文件与修改，不弹丢弃确认
+                    win._table_pane.table.item(1, 1).setText("保留中的编辑")
+                    self.app.processEvents()
+                    with (
+                        patch.object(QFileDialog, "getOpenFileName", return_value=("", "")),
+                        patch.object(QMessageBox, "warning") as mock_warn,
+                    ):
+                        win._open_btn.click()
+                        win._next_open_btn.click()
+                        self.app.processEvents()
+                        self.assertEqual(mock_warn.call_count, 0)
+                    self.assertEqual(win.mode, MODE_TABLE)
+                    self.assertEqual(win._source.display_name, "doc_a.png")
+                    self.assertEqual(win._doc.grid[1][1], "保留中的编辑")
+
+                    # 3) 选择新文件且拒绝丢弃 -> 保留原态；确认后加载多页 PDF 且保持表格模式，960px 工具栏不溢出
+                    with (
+                        patch.object(QFileDialog, "getOpenFileName", return_value=(str(pdf2), "")),
+                        patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_no,
+                    ):
+                        win._next_open_btn.click()
+                        self.app.processEvents()
+                        self.assertEqual(mock_no.call_count, 1)
+                    self.assertEqual(win._source.display_name, "doc_a.png")
+                    self.assertEqual(win._doc.grid[1][1], "保留中的编辑")
+
+                    with (
+                        patch.object(QFileDialog, "getOpenFileName", return_value=(str(pdf2), "")),
+                        patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes) as mock_yes,
+                    ):
+                        win._open_btn.click()
+                        self.assertEqual(mock_yes.call_count, 1)
+                    self.assertTrue(_pump_until(lambda: win._source is not None and win._source.display_name == "multi_2p.pdf" and not win._is_running))
+                    self.app.processEvents()
+                    self.assertEqual(win.mode, MODE_TABLE)
+                    self.assertFalse(win._page_nav.isHidden())
+                    self.assertLessEqual(win._export_btn.geometry().right(), win._open_btn.parentWidget().width())
+
+                    # 4) 切到纯文字模式 -> 完成后底部引导条同样显示 -> 通过底部「打开新文件」打开新图仍保持文字模式
+                    self.assertTrue(win.set_mode(MODE_TEXT))
+                    self.assertTrue(_pump_until(lambda: win._text_doc is not None and not win._is_running))
+                    self.app.processEvents()
+                    self.assertFalse(win._next_step_bar.isHidden())
+
+                    # 取消文件框保留当前文字结果
+                    with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")):
+                        win._next_open_btn.click()
+                        self.app.processEvents()
+                    self.assertEqual(win.mode, MODE_TEXT)
+                    self.assertEqual(win._source.display_name, "multi_2p.pdf")
+
+                    # 选择新图片 -> 保留纯文字模式并识别新图
+                    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(img2), "")):
+                        win._next_open_btn.click()
+                    self.assertTrue(_pump_until(lambda: win._source is not None and win._source.display_name == "doc_b.png" and not win._is_running))
+                    self.assertEqual(win.mode, MODE_TEXT)
+                    self.assertEqual(len(engine.text_calls), 2)
+                    self.assertFalse(win._next_step_bar.isHidden())
+            finally:
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
+                    win.close()
+                _pump_until(lambda: not win._all_workers())
 
 
 if __name__ == "__main__":
