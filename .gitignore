@@ -34,3 +34,8 @@
 !/tests/test_v02_core_and_guards.py
 !/tests/test_v02_gui_regressions.py
 !/tests/test_v03_text_mode.py
+!/packaging/
+!/packaging/windows/
+!/packaging/windows/ColumnOCR-0.3.1-x64.iss
+!/packaging/windows/build_installer.ps1
+!/packaging/windows/WIZARD_NOTICE.txt

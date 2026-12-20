@@ -4,9 +4,9 @@
 
 ## Windows 10 / 11（64 位）
 
-**[下载安装包 · v0.3.0](https://github.com/TheIanLi/ColumnOCR/releases/download/v0.3.0/ColumnOCR-0.3.0-Setup-x64.exe)** · [发布说明与校验值](https://github.com/TheIanLi/ColumnOCR/releases/tag/v0.3.0)
+**[下载安装包 · v0.3.1](https://github.com/TheIanLi/ColumnOCR/releases/download/v0.3.1/ColumnOCR-0.3.1-Setup-x64.exe)** · [发布说明与校验值](https://github.com/TheIanLi/ColumnOCR/releases/tag/v0.3.1)
 
-已安装旧版可直接运行新版安装程序升级。支持表格识别和纯文字提取。
+首次安装优先选择 `D:\ColumnOCR`，条件不满足时会自动选择当前用户的程序目录。可手动更改。已安装旧版可直接升级，默认沿用原路径。
 
 下载 `.exe`，双击安装，从开始菜单打开「列摘」。安装包已包含识别模型，无需安装 Python 或自行下载模型。安装程序未做代码签名，Windows 可能提示“未知发布者”。
 

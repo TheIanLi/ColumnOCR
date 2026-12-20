@@ -1,0 +1,35 @@
+﻿列摘 (ColumnOCR) 0.3.1 Windows x64 安装说明与许可摘要
+==========================================================
+
+1. 软件说明与隐私边界
+   - 列摘是一款本地离线表格与纯文字识别校对桌面工具，默认自动识别整张表格，
+     也支持切换至「纯文字提取」模式（跳过表格结构直接识别可编辑纯文本），
+     支持 PDF、图片与剪贴板截图。
+   - 本程序全程本地离线运行，不含自动更新、开机自启、账号登录或后台联网功能。
+   - 首次安装优先使用 D:\ColumnOCR（本地固定盘可用、可写、空间充足且目标未占用时）；否则使用当前用户程序目录。升级沿用原路径，均可手动选择。无需管理员权限，不修改 PATH，
+     不添加开机自启项。完成时默认勾选启动列摘，可取消。卸载仅清理安装文件及相关空目录。
+
+2. 运行环境前置要求（Microsoft Visual C++ x64 运行库）
+   - 本安装包未捆绑 Microsoft Visual C++ 运行库 DLL。
+   - 若本机尚未安装最新 Microsoft Visual C++ Redistributable (x64)，程序可能无法启动，
+     请从微软官方渠道下载安装：
+     * 官方直接下载（x64）：https://aka.ms/vc14/vc_redist.x64.exe
+     * 官方说明页：https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
+
+3. 开源许可与第三方组件声明
+   - 列摘（ColumnOCR）自身源码采用 MIT License 许可（Copyright (c) 2026 TheIanLi），
+     完整协议见安装目录下的 LICENSE.txt，公开源码仓库：https://github.com/TheIanLi/ColumnOCR
+   - 对应源码归档与可复用构建脚本随本安装包附带于安装目录的 source\ 中。
+   - 本安装包包含第三方开源运行库与离线 ONNX 模型权重，各自保留原有许可：
+     * PySide6-Essentials / Shiboken6 / Qt 6.12.1（LGPL-3.0-only，独立动态库 DLL，可替换）
+     * PDFium / pypdfium2（Apache-2.0 / BSD-3-Clause 及内置依赖许可）
+     * RapidOCR / RapidLayout / RapidTable 及 4 个离线 ONNX 模型（Apache-2.0）
+     * Shapely（BSD-3-Clause）及 GEOS 3.14.1（LGPL-2.1，独立动态库 DLL，可替换）
+     * OpenCV（Apache-2.0，已排除未使用的 FFmpeg 动态库）、ONNX Runtime（MIT）、
+       CPython（PSF-2.0）、NumPy（BSD-3-Clause）、certifi / tqdm（含 MPL-2.0）等
+   - 完整第三方许可清单、上游对应源码链接与许可全文，见安装目录下的
+     THIRD_PARTY_LICENSES.txt 与 licenses\ 目录。
+
+4. 快捷方式说明
+   - 安装向导默认创建开始菜单快捷方式；首次安装默认勾选创建桌面快捷方式，升级时沿用上次选择。
+   - 若桌面已存在同名「列摘.lnk」，安装程序将自动跳过，不会覆盖您的已有快捷方式。
