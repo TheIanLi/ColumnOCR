@@ -18,6 +18,7 @@
 !/src/gui/main_window.py
 !/src/gui/preview_canvas.py
 !/src/gui/table_widget.py
+!/src/gui/text_widget.py
 !/src/gui/theme.py
 !/src/gui/worker.py
 !/src/ocr_engine.py
@@ -29,5 +30,7 @@
 !/src/table/native_pdf.py
 !/src/table/types.py
 !/src/table/wired_grid.py
+!/src/text_extract.py
 !/tests/test_v02_core_and_guards.py
 !/tests/test_v02_gui_regressions.py
+!/tests/test_v03_text_mode.py

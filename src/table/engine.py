@@ -20,6 +20,7 @@ from ..ocr_engine import (
 )
 from ..pdf_extract import load_source_image
 from ..preprocess import deskew_if_needed
+from ..text_extract import TextDocument, assemble_plain_text
 from .borderless import (
     cluster_borderless_table,
     cross_validate_borderless,
@@ -163,6 +164,50 @@ class TableRecognitionEngine:
             manual_roi=manual_roi,
             cancel_check=cancel_check,
             on_progress=on_progress,
+        )
+
+    def recognize_text_image(
+        self,
+        image_bgr: np.ndarray,
+        *,
+        manual_roi: Optional[list[int]] = None,
+        cancel_check: CancelCheck = None,
+        on_progress: ProgressCallback = None,
+    ) -> TextDocument:
+        """纯文字提取：直接调用离线 OCR，跳过全部表格结构识别与表格模型加载。"""
+        t0 = time.perf_counter()
+        self._check_cancel(cancel_check)
+
+        h_orig, w_orig = image_bgr.shape[:2]
+        roi_offset = (0, 0)
+        work_bgr = image_bgr
+        if manual_roi is not None and len(manual_roi) == 4:
+            x0 = max(0, min(w_orig - 1, int(manual_roi[0])))
+            y0 = max(0, min(h_orig - 1, int(manual_roi[1])))
+            x1 = max(x0 + 1, min(w_orig, int(manual_roi[2])))
+            y1 = max(y0 + 1, min(h_orig, int(manual_roi[3])))
+            work_bgr = image_bgr[y0:y1, x0:x1]
+            roi_offset = (x0, y0)
+
+        if on_progress:
+            on_progress("正在识别画面文字...")
+        deskewed, angle, _ = deskew_if_needed(work_bgr)
+        self._check_cancel(cancel_check)
+
+        ocr_items, _ocr_tuple, _ = self.ocr_engine.detect_and_recognize(deskewed)
+        self._check_cancel(cancel_check)
+
+        text, lines = assemble_plain_text(ocr_items, bbox_offset=roi_offset)
+        return TextDocument(
+            text=text,
+            lines=lines,
+            elapsed_sec=time.perf_counter() - t0,
+            route_used="ocr_text",
+            meta={
+                "deskew_angle": angle,
+                "manual_roi_used": manual_roi is not None,
+                "box_count": len(ocr_items),
+            },
         )
 
     def recognize_image(

@@ -144,6 +144,12 @@ QPushButton#AccentOutlineBtn {
 QPushButton#AccentOutlineBtn:hover {
     background-color: #DBEAFE;
 }
+QPushButton#AccentOutlineBtn:disabled {
+    background-color: #F8FAFC;
+    color: #94A3B8;
+    border: 1px solid #E2E8F0;
+    font-weight: 500;
+}
 
 QPushButton#DangerBtn {
     background-color: #DC2626;
@@ -191,6 +197,45 @@ QHeaderView::section {
 QCheckBox {
     spacing: 6px;
     color: #334155;
+}
+QFrame#ModeToggle {
+    background-color: #F1F5F9;
+    border: 1px solid #CBD5E1;
+    border-radius: 7px;
+}
+QPushButton#ModeSegBtn {
+    background-color: transparent;
+    color: #475569;
+    border: none;
+    border-radius: 5px;
+    padding: 4px 12px;
+    min-height: 20px;
+    font-weight: 500;
+}
+QPushButton#ModeSegBtn:hover {
+    color: #0F172A;
+    background-color: #E2E8F0;
+}
+QPushButton#ModeSegBtn:checked {
+    background-color: #FFFFFF;
+    color: #1D4ED8;
+    border: 1px solid #BFDBFE;
+    font-weight: 600;
+}
+QPushButton#ModeSegBtn:disabled {
+    color: #94A3B8;
+    background-color: transparent;
+    border: none;
+}
+QPlainTextEdit#PlainTextResultEditor {
+    background-color: #FFFFFF;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 6px;
+    padding: 10px 12px;
+    font-size: 14px;
+    selection-background-color: #DBEAFE;
+    selection-color: #0F172A;
 }
 QSplitter::handle {
     background-color: #E2E8F0;

@@ -1,0 +1,636 @@
+# SPDX-License-Identifier: MIT
+"""v0.3.0 纯文字提取核心与 GUI 回归测试（仅虚构数据、离线 Qt offscreen、不碰系统剪贴板与弹窗）。"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+from PySide6.QtGui import QDropEvent, QImage, QTextCursor
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from src.gui.main_window import ColumnOcrWindow
+from src.gui.worker import MODE_TABLE, MODE_TEXT
+from src.ocr_engine import OcrBox, OfflineOcrEngine
+from src.table.engine import TableRecognitionEngine, TaskCancelledError
+from src.table.types import TableCell, TableDocument
+from src.text_extract import TextDocument, TextLine, assemble_plain_text
+
+
+def _get_qapp() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    assert isinstance(app, QApplication)
+    return app
+
+
+def _pump_until(pred, timeout_sec: float = 5.0) -> bool:
+    app = _get_qapp()
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if pred():
+            return True
+        time.sleep(0.01)
+    app.processEvents()
+    return bool(pred())
+
+
+class _FakeClipboard:
+    """内存伪剪贴板，确保单测绝不触碰宿主机系统剪贴板。"""
+
+    def __init__(self) -> None:
+        self._text: str = ""
+        self._image: QImage = QImage()
+
+    def setText(self, text: str) -> None:
+        self._text = text
+
+    def text(self) -> str:
+        return self._text
+
+    def setImage(self, image: QImage) -> None:
+        self._image = image
+
+    def image(self) -> QImage:
+        return self._image
+
+
+def _fake_image(color: int = 250) -> np.ndarray:
+    return np.full((240, 360, 3), color, dtype=np.uint8)
+
+
+def _make_box(text: str, x0: float, y0: float, x1: float, y1: float, conf: float = 0.98) -> OcrBox:
+    pts = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float32)
+    return OcrBox(
+        raw_text=text,
+        text=text,
+        confidence=conf,
+        pts=pts,
+        x0=x0,
+        y0=y0,
+        x1=x1,
+        y1=y1,
+        cx=0.5 * (x0 + x1),
+        cy=0.5 * (y0 + y1),
+    )
+
+
+def _make_table_doc(tag: str = "初版", structural_error: str | None = None) -> TableDocument:
+    grid = [
+        ["编号", "项目", "数量"],
+        ["001", f"示例甲-{tag}", "10"],
+        ["002", f"示例乙-{tag}", "20"],
+    ]
+    cells = [
+        TableCell(
+            r0=r,
+            c0=c,
+            text=val,
+            raw_text=val,
+            confidence=0.99,
+            bbox=[10 + c * 80, 10 + r * 40, 80 + c * 80, 44 + r * 40],
+        )
+        for r, row in enumerate(grid)
+        for c, val in enumerate(row)
+    ]
+    return TableDocument(
+        rows_n=3,
+        cols_n=3,
+        grid=grid,
+        cells=cells,
+        table_bbox=[8, 8, 250, 130],
+        structural_error=structural_error,
+        elapsed_sec=0.04,
+        route_used="fake_table",
+    )
+
+
+def _make_text_doc(text: str = "Hello World\n编号：00123\n批次：00042") -> TextDocument:
+    lines = [
+        TextLine(text=ln, bbox=[10, 10 + i * 32, 260, 36 + i * 32], box_count=1, avg_confidence=0.99)
+        for i, ln in enumerate(text.splitlines())
+    ]
+    return TextDocument(text=text, lines=lines, elapsed_sec=0.03, route_used="ocr_text")
+
+
+def _make_two_page_fictional_pdf(out_path: Path) -> None:
+    writer = PdfWriter()
+    for idx, lines in enumerate(
+        [
+            ["Fictional Page 1 Header", "Order ID: 00123  Batch: 00042", "Alpha Beta Gamma"],
+            ["Fictional Page 2 Header", "Serial: 00999  Status: OK"],
+        ]
+    ):
+        page = writer.add_blank_page(width=420, height=280)
+        font_dict = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font_dict)})}
+        )
+        ops = ["0 0 0 rg"]
+        y = 220
+        for ln in lines:
+            safe = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            ops.append(f"BT /F1 14 Tf 30 {y} Td ({safe}) Tj ET")
+            y -= 36
+        stream = DecodedStreamObject()
+        stream.set_data("\n".join(ops).encode("latin1"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+    with out_path.open("wb") as f:
+        writer.write(f)
+
+
+class _DualModeFakeEngine:
+    def __init__(self, table_handler=None, text_handler=None) -> None:
+        self._table_handler = table_handler or (lambda idx, _roi, _cc, _prog: _make_table_doc(tag=f"t{idx}"))
+        self._text_handler = text_handler or (lambda idx, _roi, _cc, _prog: _make_text_doc(f"第{idx}次提取\nID: 00123"))
+        self.table_calls: list[dict] = []
+        self.pdf_table_calls: list[dict] = []
+        self.text_calls: list[dict] = []
+
+    def recognize_image(self, image_bgr, manual_roi=None, cancel_check=None, on_progress=None) -> TableDocument:
+        self.table_calls.append({"manual_roi": list(manual_roi) if manual_roi is not None else None})
+        return self._table_handler(len(self.table_calls), manual_roi, cancel_check, on_progress)
+
+    def recognize_pdf_page(
+        self, pdf_path, page_index=0, preloaded_bgr=None, manual_roi=None, cancel_check=None, on_progress=None
+    ) -> TableDocument:
+        self.pdf_table_calls.append({"page_index": page_index, "manual_roi": manual_roi})
+        return self._table_handler(len(self.pdf_table_calls), manual_roi, cancel_check, on_progress)
+
+    def recognize_text_image(self, image_bgr, manual_roi=None, cancel_check=None, on_progress=None) -> TextDocument:
+        self.text_calls.append(
+            {
+                "shape": tuple(image_bgr.shape),
+                "manual_roi": list(manual_roi) if manual_roi is not None else None,
+            }
+        )
+        return self._text_handler(len(self.text_calls), manual_roi, cancel_check, on_progress)
+
+
+class TestV03TextMode(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = _get_qapp()
+
+    def test_01_assemble_plain_text_reading_order_spaces_and_leading_zeros(self) -> None:
+        """按基本阅读顺序拼装纯文本：保留换行、英文空格、前导零，不破坏中文连续性。"""
+        # 故意打乱输入顺序，并包含同行轻微 y 抖动、中英混排、双列间距与前导零
+        boxes = [
+            _make_box("World", 120, 22, 195, 46),
+            _make_box("Hello", 30, 20, 108, 44),
+            _make_box("00042", 260, 74, 340, 98),
+            _make_box("编号：00123", 30, 72, 165, 96),
+            _make_box("第二段", 104, 126, 178, 150),
+            _make_box("中文", 30, 125, 100, 149),
+            _make_box("Code: 0755-80001234", 30, 178, 280, 202),
+        ]
+        text, lines = assemble_plain_text(boxes, bbox_offset=(10, 5))
+        self.assertEqual(
+            text,
+            "Hello World\n编号：00123 00042\n中文第二段\nCode: 0755-80001234",
+        )
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[0].bbox, [40, 25, 205, 51])
+
+        # TextDocument 编辑追踪（含初始空文本边界）
+        empty_doc = TextDocument(text="")
+        self.assertFalse(empty_doc.has_unsaved_edits())
+        self.assertFalse(empty_doc.is_edited)
+        empty_doc.set_text("001 新增")
+        self.assertTrue(empty_doc.has_unsaved_edits())
+        self.assertTrue(empty_doc.is_edited)
+        empty_doc.mark_saved()
+        self.assertFalse(empty_doc.has_unsaved_edits())
+        self.assertTrue(empty_doc.is_edited)
+        self.assertEqual(empty_doc.reset_text(), "")
+        self.assertFalse(empty_doc.is_edited)
+
+    def test_02_engine_recognize_text_skips_table_structure_and_supports_roi_and_cancel(self) -> None:
+        """文字模式直接调用 OCR，跳过表格结构检测且绝不加载表格 DL 模型。"""
+
+        class _FakeOcr:
+            def __init__(self) -> None:
+                self.seen_shapes: list[tuple[int, ...]] = []
+
+            def detect_and_recognize(self, image_bgr):
+                self.seen_shapes.append(tuple(image_bgr.shape))
+                return [_make_box("Order 00108", 12, 14, 140, 38)], None, 0.01
+
+        fake_ocr = _FakeOcr()
+        engine = TableRecognitionEngine(ocr_engine=fake_ocr)
+        with (
+            patch("src.table.engine.detect_all_wired_grids", side_effect=AssertionError("不得调用表格网格检测")),
+            patch.object(engine, "_get_rapid_layout", side_effect=AssertionError("不得加载版面模型")),
+            patch.object(engine, "_get_rapid_table", side_effect=AssertionError("不得加载表格结构模型")),
+        ):
+            doc = engine.recognize_text_image(_fake_image(), manual_roi=[20, 30, 220, 130])
+            self.assertEqual(doc.text, "Order 00108")
+            self.assertEqual(doc.route_used, "ocr_text")
+            self.assertFalse(engine.dl_table_models_loaded)
+            self.assertEqual(fake_ocr.seen_shapes[-1], (100, 200, 3))
+            self.assertEqual(doc.lines[0].bbox, [32, 44, 160, 68])
+
+            with self.assertRaises(TaskCancelledError):
+                engine.recognize_text_image(_fake_image(), cancel_check=lambda: True)
+
+    def test_03_home_preselect_text_then_paste_drop_and_pdf_current_page(self) -> None:
+        """默认表格识别；首页先选纯文字后，粘贴截图、拖入图片与打开 PDF 当前页均直接走文字 OCR。"""
+        fake_cb = _FakeClipboard()
+        engine = _DualModeFakeEngine()
+        with patch.object(QApplication, "clipboard", return_value=fake_cb):
+            win = ColumnOcrWindow(engine=engine)
+            try:
+                # 默认自动表格识别
+                self.assertEqual(win.mode, MODE_TABLE)
+                self.assertTrue(win._home_table_mode_btn.isChecked())
+                self.assertFalse(win._home_text_mode_btn.isChecked())
+                self.assertTrue(win._ws_table_mode_btn.isChecked())
+
+                # 首页先选纯文字模式
+                win._home_text_mode_btn.click()
+                self.app.processEvents()
+                self.assertEqual(win.mode, MODE_TEXT)
+                self.assertTrue(win._home_text_mode_btn.isChecked())
+                self.assertTrue(win._ws_text_mode_btn.isChecked())
+
+                # 1) 粘贴截图 -> 直接进入文字模式提取
+                qimg = QImage(160, 100, QImage.Format.Format_RGB32)
+                qimg.fill(Qt.GlobalColor.white)
+                fake_cb.setImage(qimg)
+                self.assertTrue(win.paste_from_clipboard(auto_recognize=True))
+                self.assertTrue(_pump_until(lambda: len(engine.text_calls) == 1 and not win._is_running))
+                self.assertEqual(len(engine.table_calls), 0)
+                self.assertEqual(win._right_stack.currentWidget(), win._text_pane)
+                self.assertIn("ID: 00123", win._text_pane.current_text())
+
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    # 2) 拖入虚构图片 -> 仍在文字模式提取
+                    png_path = root / "fictional_note.png"
+                    cv2.imwrite(str(png_path), _fake_image(245))
+                    mime = QMimeData()
+                    mime.setUrls([QUrl.fromLocalFile(str(png_path))])
+                    drop_ev = QDropEvent(
+                        QPointF(100, 100),
+                        Qt.DropAction.CopyAction,
+                        mime,
+                        Qt.MouseButton.LeftButton,
+                        Qt.KeyboardModifier.NoModifier,
+                    )
+                    win.dropEvent(drop_ev)
+                    self.assertTrue(_pump_until(lambda: len(engine.text_calls) == 2 and not win._is_running))
+                    self.assertEqual(len(engine.table_calls), 0)
+                    self.assertEqual(win._source.display_name, "fictional_note.png")
+
+                    # 3) 打开虚构 2 页 PDF -> 当前页直接走文字 OCR，翻页仅识别新当前页，不合并多页
+                    pdf_path = root / "fictional_2pages.pdf"
+                    _make_two_page_fictional_pdf(pdf_path)
+                    self.assertTrue(win.load_file(pdf_path, page_index=0, auto_recognize=True))
+                    self.assertTrue(_pump_until(lambda: len(engine.text_calls) == 3 and not win._is_running))
+                    self.assertEqual(len(engine.pdf_table_calls), 0)
+                    self.assertEqual(win._source.page_index, 0)
+                    self.assertEqual(win._source.page_count, 2)
+
+                    win._next_page_btn.click()
+                    self.assertTrue(_pump_until(lambda: len(engine.text_calls) == 4 and not win._is_running))
+                    self.assertEqual(len(engine.pdf_table_calls), 0)
+                    self.assertEqual(win._source.page_index, 1)
+                    self.assertEqual(win._text_pane.current_text(), "第4次提取\nID: 00123")
+            finally:
+                win.close()
+                _pump_until(lambda: not win._all_workers())
+
+    def test_04_table_failure_switches_to_text_on_same_original_image(self) -> None:
+        """表格识别失败（严重结构异常或异常抛出）后，可在同一原图直接切换提取纯文字。"""
+        table_outcomes = [
+            lambda: _make_table_doc(tag="损坏", structural_error="borderless_no_valid_table"),
+            lambda: (_ for _ in ()).throw(RuntimeError("模拟表格结构模型不可用")),
+        ]
+        engine = _DualModeFakeEngine(
+            table_handler=lambda idx, _roi, _cc, _prog: table_outcomes[idx - 1](),
+            text_handler=lambda idx, _roi, _cc, _prog: _make_text_doc(f"Fallback Text {idx}\nCode: 0007"),
+        )
+        win = ColumnOcrWindow(engine=engine)
+        try:
+            src_img = _fake_image(232)
+            win.load_bgr_image(src_img, display_name="非表格截图.png", auto_recognize=True)
+            self.assertTrue(_pump_until(lambda: win._doc is not None and not win._is_running))
+            self.assertTrue(win._doc.is_severely_broken)
+            self.assertFalse(win._error_banner.isHidden())
+            self.assertFalse(win._err_to_text_btn.isHidden())
+            self.assertFalse(win._copy_all_btn.isEnabled())
+            self.assertFalse(win._export_btn.isEnabled())
+
+            # 情形 1：严重结构异常 -> 点击错误横幅「切换提取纯文字」，同一原图不丢失
+            orig_source = win._source
+            win._err_to_text_btn.click()
+            self.assertTrue(_pump_until(lambda: win._text_doc is not None and not win._is_running))
+            self.assertEqual(win.mode, MODE_TEXT)
+            self.assertIs(win._source, orig_source)
+            self.assertIsNone(win._doc)
+            self.assertTrue(win._error_banner.isHidden())
+            self.assertEqual(win._text_pane.current_text(), "Fallback Text 1\nCode: 0007")
+
+            # 情形 2：切回表格并触发异常失败 -> 同样可在同一原图一键切回提取纯文字
+            win._ws_table_mode_btn.click()
+            self.assertTrue(_pump_until(lambda: win._last_error_msg is not None and not win._is_running))
+            self.assertEqual(win.mode, MODE_TABLE)
+            self.assertIsNone(win._doc)
+            self.assertFalse(win._error_banner.isHidden())
+            self.assertFalse(win._err_to_text_btn.isHidden())
+
+            win._err_to_text_btn.click()
+            self.assertTrue(_pump_until(lambda: win._text_doc is not None and not win._is_running))
+            self.assertEqual(win.mode, MODE_TEXT)
+            self.assertIs(win._source, orig_source)
+            self.assertTrue(win._error_banner.isHidden())
+            self.assertEqual(win._text_pane.current_text(), "Fallback Text 2\nCode: 0007")
+        finally:
+            win.close()
+            _pump_until(lambda: not win._all_workers())
+
+    def test_05_text_edit_copy_selection_copy_all_and_unsaved_edit_guards(self) -> None:
+        """纯文本可编辑、复制选中与一键复制全部（当前编辑结果），切换/重识/关闭均不得静默丢失已编辑内容。"""
+        fake_cb = _FakeClipboard()
+        engine = _DualModeFakeEngine(
+            text_handler=lambda idx, _roi, _cc, _prog: _make_text_doc(
+                f"Hello World v{idx}\n编号：00123\n批次：00042"
+            ),
+        )
+        with patch.object(QApplication, "clipboard", return_value=fake_cb):
+            win = ColumnOcrWindow(engine=engine)
+            try:
+                win.set_mode(MODE_TEXT, auto_recognize=False)
+                win.load_bgr_image(_fake_image(), display_name="虚构纯文本.png", auto_recognize=True)
+                self.assertTrue(_pump_until(lambda: win._text_doc is not None and not win._is_running))
+
+                # 编辑纯文本
+                edited_text = "Hello World v1 (已校对)\n编号：00123\n批次：00042-修订"
+                win._text_pane.editor.setPlainText(edited_text)
+                self.app.processEvents()
+                assert win._text_doc is not None
+                self.assertTrue(win._text_doc.has_unsaved_edits())
+                self.assertEqual(win._text_doc.text, edited_text)
+
+                # 选中跨行片段并复制选中 -> 保留 \n（非 \u2029），且不清除未保存状态
+                cursor = win._text_pane.editor.textCursor()
+                start_pos = edited_text.index("00123")
+                end_pos = edited_text.index("00042") + len("00042")
+                cursor.setPosition(start_pos)
+                cursor.setPosition(end_pos, QTextCursor.MoveMode.KeepAnchor)
+                win._text_pane.editor.setTextCursor(cursor)
+                self.app.processEvents()
+                self.assertTrue(win._copy_text_sel_btn.isEnabled())
+                win._copy_text_sel_btn.click()
+                self.app.processEvents()
+                self.assertEqual(fake_cb.text(), "00123\n批次：00042")
+                self.assertNotIn("\u2029", fake_cb.text())
+                self.assertTrue(win._text_doc.has_unsaved_edits())
+
+                # 未复制全部时切换表格模式 -> 弹窗确认，拒绝时保持在文字模式且保留编辑
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_warn:
+                    win._ws_table_mode_btn.click()
+                    self.app.processEvents()
+                    self.assertEqual(mock_warn.call_count, 1)
+                self.assertEqual(win.mode, MODE_TEXT)
+                self.assertTrue(win._ws_text_mode_btn.isChecked())
+                self.assertFalse(win._ws_table_mode_btn.isChecked())
+                self.assertEqual(win._text_pane.current_text(), edited_text)
+                self.assertEqual(len(engine.table_calls), 0)
+
+                # 未复制全部时点击重新识别 / 手动框选 / 导入新图 / 关闭窗口 -> 拒绝时均保留编辑
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_warn:
+                    win._rerun_btn.click()
+                    win._canvas.manualRoiSelected.emit([10, 10, 180, 120])
+                    self.assertFalse(win.load_bgr_image(_fake_image(200), display_name="新图.png"))
+                    self.assertFalse(win.close())
+                    self.app.processEvents()
+                    self.assertEqual(mock_warn.call_count, 4)
+                self.assertEqual(len(engine.text_calls), 1)
+                self.assertEqual(win._text_pane.current_text(), edited_text)
+
+                # 一键复制全部 -> 复制的是当前编辑结果，并标记已保存
+                win._copy_text_all_btn.click()
+                self.app.processEvents()
+                self.assertEqual(fake_cb.text(), edited_text)
+                self.assertFalse(win._text_doc.has_unsaved_edits())
+
+                # 再次编辑后确认放弃 -> 切到表格模式
+                win._text_pane.editor.setPlainText(edited_text + "\n追加行")
+                self.app.processEvents()
+                self.assertTrue(win._text_doc.has_unsaved_edits())
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes) as mock_warn:
+                    win._ws_table_mode_btn.click()
+                    self.assertEqual(mock_warn.call_count, 1)
+                self.assertTrue(_pump_until(lambda: win._doc is not None and not win._is_running))
+                self.assertEqual(win.mode, MODE_TABLE)
+                self.assertIsNone(win._text_doc)
+
+                # 表格模式下编辑单元格 -> 切换纯文字模式拒绝时不得静默丢失表格编辑
+                item = win._table_pane.table.item(1, 1)
+                assert item is not None
+                item.setText("表格手工修订")
+                self.app.processEvents()
+                assert win._doc is not None
+                self.assertTrue(win._doc.has_unsaved_edits())
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_warn:
+                    win._ws_text_mode_btn.click()
+                    self.app.processEvents()
+                    self.assertEqual(mock_warn.call_count, 1)
+                self.assertEqual(win.mode, MODE_TABLE)
+                self.assertTrue(win._ws_table_mode_btn.isChecked())
+                self.assertEqual(win._doc.grid[1][1], "表格手工修订")
+
+                # 确认放弃后切回纯文字
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes) as mock_warn:
+                    win._ws_text_mode_btn.click()
+                    self.assertEqual(mock_warn.call_count, 1)
+                self.assertTrue(_pump_until(lambda: win._text_doc is not None and not win._is_running))
+                self.assertEqual(win.mode, MODE_TEXT)
+                self.assertIsNone(win._doc)
+            finally:
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
+                    win.close()
+                _pump_until(lambda: not win._all_workers())
+
+    def test_06_stale_result_isolation_across_mode_switches(self) -> None:
+        """慢任务运行中快速切换模式：旧任务滞后返回必须被严格丢弃，绝不污染新模式结果。"""
+        table_started = threading.Event()
+        table_release = threading.Event()
+        text_started = threading.Event()
+        text_release = threading.Event()
+
+        def _table_handler(idx, _roi, _cc, _prog):
+            if idx == 1:
+                table_started.set()
+                table_release.wait(timeout=5.0)
+                return _make_table_doc(tag="滞后旧表格")
+            return _make_table_doc(tag="新表格-正常")
+
+        def _text_handler(idx, _roi, _cc, _prog):
+            if idx == 1:
+                return _make_text_doc("快速文字结果 001")
+            text_started.set()
+            text_release.wait(timeout=5.0)
+            return _make_text_doc("滞后旧文字")
+
+        engine = _DualModeFakeEngine(table_handler=_table_handler, text_handler=_text_handler)
+        win = ColumnOcrWindow(engine=engine)
+        try:
+            # 1) 启动慢表格任务 -> 运行中切到纯文字模式 -> 放行慢表格任务 -> 文字结果不被污染
+            win.load_bgr_image(_fake_image(), display_name="竞态图.png", auto_recognize=True)
+            self.assertTrue(table_started.wait(timeout=2.0))
+            self.assertTrue(win.set_mode(MODE_TEXT))
+            table_release.set()
+            self.assertTrue(_pump_until(lambda: win._text_doc is not None and not win._is_running and not win._retired_workers))
+            self.assertEqual(win.mode, MODE_TEXT)
+            self.assertIsNone(win._doc)
+            self.assertEqual(win._text_pane.current_text(), "快速文字结果 001")
+
+            # 2) 启动慢文字任务 -> 运行中切回表格模式 -> 放行慢文字任务 -> 表格结果不被污染
+            self.assertTrue(win.start_recognition(manual_roi=None))
+            self.assertTrue(text_started.wait(timeout=2.0))
+            self.assertTrue(win.set_mode(MODE_TABLE))
+            text_release.set()
+            self.assertTrue(_pump_until(lambda: win._doc is not None and not win._is_running and not win._retired_workers))
+            self.assertEqual(win.mode, MODE_TABLE)
+            self.assertIsNone(win._text_doc)
+            self.assertEqual(win._doc.grid[1][1], "示例甲-新表格-正常")
+        finally:
+            table_release.set()
+            text_release.set()
+            win.close()
+            _pump_until(lambda: not win._all_workers())
+
+    def test_07_subprocess_close_while_text_running_exits_zero_no_crash(self) -> None:
+        """文字模式慢任务运行超过 1500ms 时关闭窗口，进程正常退出 0，不触发 QThread 销毁崩溃。"""
+        script = r"""
+import os, time
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+import numpy as np
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+from src.gui.main_window import ColumnOcrWindow
+from src.gui.worker import MODE_TEXT
+from src.text_extract import TextDocument
+
+class SlowTextEngine:
+    def recognize_text_image(self, image_bgr, manual_roi=None, cancel_check=None, on_progress=None):
+        time.sleep(1.85)
+        return TextDocument(text="Slow text result 00123")
+
+app = QApplication([])
+win = ColumnOcrWindow(engine=SlowTextEngine())
+win.show()
+win.set_mode(MODE_TEXT, auto_recognize=False)
+win.load_bgr_image(np.full((120, 160, 3), 255, dtype=np.uint8), display_name="慢文字.png", auto_recognize=True)
+
+ticks = []
+tick_timer = QTimer()
+tick_timer.timeout.connect(lambda: ticks.append(time.monotonic()))
+tick_timer.start(50)
+
+def trigger_close():
+    t0 = time.monotonic()
+    res = win.close()
+    dt = time.monotonic() - t0
+    assert res is False, f"expected deferred close, got {res}"
+    assert dt < 0.25, f"closeEvent blocked UI for {dt:.3f}s"
+
+QTimer.singleShot(120, trigger_close)
+QTimer.singleShot(6000, lambda: app.exit(99))
+rc = app.exec()
+tick_timer.stop()
+assert rc == 0, f"unexpected app.exec rc={rc}"
+assert len(ticks) >= 10, f"event loop seemed blocked, ticks={len(ticks)}"
+assert not win._all_workers(), "workers still tracked after exit"
+print(f"OK text_close ticks={len(ticks)}")
+"""
+        env = os.environ.copy()
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"子进程未正常退出(rc={proc.returncode})\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+        )
+        self.assertIn("OK text_close ticks=", proc.stdout)
+        self.assertNotIn("Destroyed while thread is still running", proc.stderr)
+
+    @unittest.skipUnless(
+        os.environ.get("COLOCR_TEST_OCR_MODEL_DIR"),
+        "仅在显式提供离线只读模型目录 COLOCR_TEST_OCR_MODEL_DIR 时执行真实 OCR 模型集成测试",
+    )
+    def test_08_real_offline_ocr_models_text_extraction_and_pdf(self) -> None:
+        """离线只读实测 PP-OCRv6 Small：保留换行、英文空格、前导零，且不加载表格 DL 模型。"""
+        model_dir = Path(os.environ["COLOCR_TEST_OCR_MODEL_DIR"])
+        ocr = OfflineOcrEngine(model_dir=model_dir, num_threads=2)
+        engine = TableRecognitionEngine(ocr_engine=ocr)
+
+        font_candidates = [
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+        font_path = next((p for p in font_candidates if Path(p).is_file()), None)
+        font = ImageFont.truetype(font_path, 26) if font_path else ImageFont.load_default()
+
+        pil_img = Image.new("RGB", (880, 320), (255, 255, 255))
+        draw = ImageDraw.Draw(pil_img)
+        fictional_lines = [
+            "Hello World Plain Text Check",
+            "Order ID: 00123 Batch: 00042",
+            "虚构测试记录 编号007 正常",
+            "Alpha Beta Gamma 0099",
+        ]
+        y = 32
+        for ln in fictional_lines:
+            draw.text((36, y), ln, fill=(15, 23, 42), font=font)
+            y += 64
+        bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+
+        doc = engine.recognize_text_image(bgr)
+        self.assertFalse(engine.dl_table_models_loaded)
+        self.assertEqual(doc.route_used, "ocr_text")
+        out_lines = doc.text.splitlines()
+        self.assertEqual(len(out_lines), 4, f"实际识别文本：\n{doc.text}")
+        self.assertIn("Hello World", out_lines[0])
+        self.assertIn("00123", out_lines[1])
+        self.assertIn("00042", out_lines[1])
+        self.assertIn("007", out_lines[2])
+        self.assertIn("Alpha Beta Gamma", out_lines[3])
+        self.assertIn("0099", out_lines[3])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

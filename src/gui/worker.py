@@ -12,7 +12,9 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 from ..table.engine import TableRecognitionEngine, TaskCancelledError
-from ..table.types import TableDocument
+
+MODE_TABLE = "table"
+MODE_TEXT = "text"
 
 
 @dataclass
@@ -22,13 +24,14 @@ class RecognitionRequest:
     page_index: int
     image_bgr: np.ndarray
     manual_roi: Optional[list[int]] = None
+    mode: str = MODE_TABLE
 
 
 class RecognitionWorker(QThread):
-    """在独立后台线程运行整表识别，确保界面始终流畅响应。"""
+    """在独立后台线程运行表格识别或纯文字提取，确保界面始终流畅响应。"""
 
     progress = Signal(int, str)
-    succeeded = Signal(int, object)  # (task_id, TableDocument)
+    succeeded = Signal(int, object)  # (task_id, TableDocument | TextDocument)
     failed = Signal(int, str)
     cancelled = Signal(int)
 
@@ -68,7 +71,14 @@ class RecognitionWorker(QThread):
                         self.progress.emit(tid, msg)
 
                 src = self.request.source_path
-                if src is not None and src.suffix.lower() == ".pdf":
+                if self.request.mode == MODE_TEXT:
+                    doc = self._engine.recognize_text_image(
+                        self.request.image_bgr,
+                        manual_roi=self.request.manual_roi,
+                        cancel_check=self.is_cancelled,
+                        on_progress=_on_prog,
+                    )
+                elif src is not None and src.suffix.lower() == ".pdf":
                     doc = self._engine.recognize_pdf_page(
                         src,
                         page_index=self.request.page_index,

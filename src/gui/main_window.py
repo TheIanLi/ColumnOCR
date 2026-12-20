@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""列摘 v0.2 主窗口：拖入/粘贴即自动整表识别，左侧原图对照，右侧类 Excel 表格编辑与复制导出。"""
+"""列摘 v0.3 主窗口：默认自动整表识别，支持首页与工作区一键切换纯文字提取、原图对照与安全编辑复制。"""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSplitter,
@@ -32,10 +33,12 @@ from PySide6.QtWidgets import (
 from ..pdf_extract import OversizedImageError, load_source_image
 from ..table.engine import TableRecognitionEngine
 from ..table.types import TableDocument, friendly_structural_messages_zh
+from ..text_extract import TextDocument
 from .preview_canvas import PreviewCanvas
 from .table_widget import EditableTablePane
+from .text_widget import EditableTextPane
 from .theme import APP_STYLESHEET, bgr_to_qpixmap, build_app_icon
-from .worker import RecognitionRequest, RecognitionWorker
+from .worker import MODE_TABLE, MODE_TEXT, RecognitionRequest, RecognitionWorker
 
 SUPPORTED_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
@@ -50,11 +53,11 @@ class LoadedSource:
 
 
 class ColumnOcrWindow(QMainWindow):
-    """列摘 v0.2 桌面主窗口。"""
+    """列摘 v0.3 桌面主窗口（默认表格识别，支持切换纯文字提取）。"""
 
     def __init__(self, engine: Optional[TableRecognitionEngine] = None, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("列摘 · 离线表格识别工具")
+        self.setWindowTitle("列摘 · 离线表格与文字识别工具")
         self.setWindowIcon(build_app_icon(48))
         self.resize(1240, 760)
         self.setMinimumSize(960, 620)
@@ -72,13 +75,42 @@ class ColumnOcrWindow(QMainWindow):
         self._close_confirmed = False
         self._close_accepted = False
 
+        self._mode: str = MODE_TABLE
         self._source: Optional[LoadedSource] = None
         self._doc: Optional[TableDocument] = None
+        self._text_doc: Optional[TextDocument] = None
+        self._last_error_msg: Optional[str] = None
         self._last_manual_roi: Optional[list[int]] = None
 
         self._build_ui()
         self._setup_shortcuts()
+        self._sync_mode_ui()
         self._refresh_controls()
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def _build_mode_toggle(self, table_text: str, text_text: str) -> tuple[QFrame, QPushButton, QPushButton]:
+        frame = QFrame()
+        frame.setObjectName("ModeToggle")
+        hl = QHBoxLayout(frame)
+        hl.setContentsMargins(2, 2, 2, 2)
+        hl.setSpacing(2)
+
+        btn_table = QPushButton(table_text)
+        btn_table.setObjectName("ModeSegBtn")
+        btn_table.setCheckable(True)
+        btn_table.clicked.connect(lambda _checked=False: self.set_mode(MODE_TABLE))
+        hl.addWidget(btn_table)
+
+        btn_text = QPushButton(text_text)
+        btn_text.setObjectName("ModeSegBtn")
+        btn_text.setCheckable(True)
+        btn_text.clicked.connect(lambda _checked=False: self.set_mode(MODE_TEXT))
+        hl.addWidget(btn_text)
+
+        return frame, btn_table, btn_text
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -124,7 +156,7 @@ class ColumnOcrWindow(QMainWindow):
         title_lbl = QLabel("列摘")
         title_lbl.setStyleSheet("font-size: 26px; font-weight: 700; color: #0F172A;")
         brand.addWidget(title_lbl)
-        sub_lbl = QLabel("离线表格识别与提取工具")
+        sub_lbl = QLabel("离线表格与纯文字识别工具")
         sub_lbl.setStyleSheet("font-size: 14px; color: #64748B; padding-top: 8px;")
         brand.addWidget(sub_lbl)
         brand.addStretch(1)
@@ -134,22 +166,34 @@ class ColumnOcrWindow(QMainWindow):
         # 中央拖放区
         self._drop_card = QFrame()
         self._drop_card.setObjectName("DropZoneCard")
-        self._drop_card.setMinimumSize(520, 310)
+        self._drop_card.setMinimumSize(520, 326)
         self._drop_card.setMaximumWidth(680)
         dl = QVBoxLayout(self._drop_card)
-        dl.setContentsMargins(36, 44, 36, 44)
+        dl.setContentsMargins(36, 36, 36, 36)
         dl.setSpacing(14)
         dl.addStretch(1)
 
-        t1 = QLabel("拖入 PDF 或图片，自动识别整张表格")
-        t1.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        t1.setStyleSheet("font-size: 19px; font-weight: 600; color: #0F172A; background: transparent;")
-        dl.addWidget(t1)
+        # 首页简洁模式切换（默认表格识别，可先选纯文字再导入/粘贴）
+        mode_row = QHBoxLayout()
+        mode_row.addStretch(1)
+        home_toggle, self._home_table_mode_btn, self._home_text_mode_btn = self._build_mode_toggle(
+            "表格识别", "纯文字提取"
+        )
+        mode_row.addWidget(home_toggle)
+        mode_row.addStretch(1)
+        dl.addLayout(mode_row)
 
-        t2 = QLabel("支持 PDF、PNG、JPG、BMP、WebP，或直接按 Ctrl+V 粘贴微信截图")
-        t2.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        t2.setStyleSheet("font-size: 13px; color: #64748B; background: transparent;")
-        dl.addWidget(t2)
+        self._home_title_lbl = QLabel("拖入 PDF 或图片，自动识别整张表格")
+        self._home_title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._home_title_lbl.setStyleSheet(
+            "font-size: 19px; font-weight: 600; color: #0F172A; background: transparent;"
+        )
+        dl.addWidget(self._home_title_lbl)
+
+        self._home_sub_lbl = QLabel("支持 PDF、PNG、JPG、BMP、WebP，或直接按 Ctrl+V 粘贴微信截图")
+        self._home_sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._home_sub_lbl.setStyleSheet("font-size: 13px; color: #64748B; background: transparent;")
+        dl.addWidget(self._home_sub_lbl)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
@@ -174,10 +218,10 @@ class ColumnOcrWindow(QMainWindow):
         vl.addLayout(center_row)
 
         vl.addStretch(1)
-        foot = QLabel("无需手动框选 · 识别后可直接编辑、按列复制或导出 Excel · 全程本地离线运行")
-        foot.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        foot.setStyleSheet("font-size: 12px; color: #94A3B8;")
-        vl.addWidget(foot)
+        self._home_foot_lbl = QLabel("无需手动框选 · 识别后可直接编辑、按列复制或导出 Excel · 全程本地离线运行")
+        self._home_foot_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._home_foot_lbl.setStyleSheet("font-size: 12px; color: #94A3B8;")
+        vl.addWidget(self._home_foot_lbl)
         return page
 
     def _build_workspace_page(self) -> QWidget:
@@ -203,9 +247,12 @@ class ColumnOcrWindow(QMainWindow):
         self._paste_btn.clicked.connect(lambda _checked=False: self.paste_from_clipboard())
         tl.addWidget(self._paste_btn)
 
+        ws_toggle, self._ws_table_mode_btn, self._ws_text_mode_btn = self._build_mode_toggle("表格", "文字")
+        tl.addWidget(ws_toggle)
+
         self._manual_roi_btn = QPushButton("手动框选")
         self._manual_roi_btn.setCheckable(True)
-        self._manual_roi_btn.setToolTip("复杂排版或仅需提取页面局部表格时，可在左侧原图拖拽框选区域")
+        self._manual_roi_btn.setToolTip("仅需提取页面局部内容时，可在左侧原图拖拽框选区域")
         self._manual_roi_btn.toggled.connect(self._on_manual_roi_toggled)
         tl.addWidget(self._manual_roi_btn)
 
@@ -246,6 +293,20 @@ class ColumnOcrWindow(QMainWindow):
         self._export_btn.setObjectName("PrimaryBtn")
         self._export_btn.clicked.connect(lambda _checked=False: self.export_excel_dialog())
         tl.addWidget(self._export_btn)
+
+        self._copy_text_sel_btn = QPushButton("复制选中")
+        self._copy_text_sel_btn.setObjectName("AccentOutlineBtn")
+        self._copy_text_sel_btn.setToolTip("复制右侧编辑框中当前选中的纯文字")
+        self._copy_text_sel_btn.clicked.connect(lambda _checked=False: self.copy_text_selection(interactive=True))
+        self._copy_text_sel_btn.setVisible(False)
+        tl.addWidget(self._copy_text_sel_btn)
+
+        self._copy_text_all_btn = QPushButton("复制全部")
+        self._copy_text_all_btn.setObjectName("PrimaryBtn")
+        self._copy_text_all_btn.setToolTip("一键复制当前编辑后的全部纯文字")
+        self._copy_text_all_btn.clicked.connect(lambda _checked=False: self.copy_all_text(interactive=True))
+        self._copy_text_all_btn.setVisible(False)
+        tl.addWidget(self._copy_text_all_btn)
 
         vl.addWidget(top_bar)
 
@@ -300,7 +361,7 @@ class ColumnOcrWindow(QMainWindow):
         self._info_banner.setVisible(False)
         bbl.addWidget(self._info_banner)
 
-        # 严重结构异常横幅
+        # 严重结构异常 / 识别失败横幅
         self._error_banner = QFrame()
         self._error_banner.setObjectName("ErrorBanner")
         ebl = QHBoxLayout(self._error_banner)
@@ -310,6 +371,10 @@ class ColumnOcrWindow(QMainWindow):
         self._error_lbl.setWordWrap(True)
         self._error_lbl.setStyleSheet("color: #991B1B; font-size: 12px; font-weight: 600; background: transparent;")
         ebl.addWidget(self._error_lbl, 1)
+        self._err_to_text_btn = QPushButton("切换提取纯文字")
+        self._err_to_text_btn.setObjectName("AccentOutlineBtn")
+        self._err_to_text_btn.clicked.connect(lambda _checked=False: self.set_mode(MODE_TEXT))
+        ebl.addWidget(self._err_to_text_btn)
         self._err_roi_btn = QPushButton("手动框选重识")
         self._err_roi_btn.clicked.connect(lambda _checked=False: self._manual_roi_btn.setChecked(True))
         ebl.addWidget(self._err_roi_btn)
@@ -352,14 +417,23 @@ class ColumnOcrWindow(QMainWindow):
         self._canvas.roiModeExited.connect(self._on_roi_mode_exited)
         pl.addWidget(self._canvas, 1)
 
-        # 右侧可编辑表格区
+        # 右侧结果区（表格模式 / 纯文字模式切换）
         self._table_pane = EditableTablePane()
         self._table_pane.cellFocused.connect(self._on_cell_focused)
         self._table_pane.copyFeedback.connect(self._show_status)
         self._table_pane.documentEdited.connect(self._refresh_banners_and_controls)
 
+        self._text_pane = EditableTextPane()
+        self._text_pane.copyFeedback.connect(self._show_status)
+        self._text_pane.documentEdited.connect(self._refresh_banners_and_controls)
+        self._text_pane.selectionChangedState.connect(lambda _has_sel: self._refresh_controls())
+
+        self._right_stack = QStackedWidget()
+        self._right_stack.addWidget(self._table_pane)
+        self._right_stack.addWidget(self._text_pane)
+
         self._splitter.addWidget(self._preview_panel)
-        self._splitter.addWidget(self._table_pane)
+        self._splitter.addWidget(self._right_stack)
         self._splitter.setSizes([450, 760])
         self._splitter.setStretchFactor(0, 4)
         self._splitter.setStretchFactor(1, 6)
@@ -379,8 +453,81 @@ class ColumnOcrWindow(QMainWindow):
         if isinstance(fw, QLineEdit):
             return
         cb = QApplication.clipboard()
-        if cb is not None and not cb.image().isNull():
+        if cb is None:
+            return
+        if isinstance(fw, QPlainTextEdit) and cb.image().isNull():
+            if cb.text():
+                fw.paste()
+            return
+        if not cb.image().isNull():
             self.paste_from_clipboard()
+
+    # ---------------- 模式切换（默认表格 / 纯文字） ----------------
+
+    def _sync_mode_ui(self) -> None:
+        is_text = self._mode == MODE_TEXT
+        for btn, checked in (
+            (self._home_table_mode_btn, not is_text),
+            (self._home_text_mode_btn, is_text),
+            (self._ws_table_mode_btn, not is_text),
+            (self._ws_text_mode_btn, is_text),
+        ):
+            btn.blockSignals(True)
+            btn.setChecked(checked)
+            btn.blockSignals(False)
+
+        if is_text:
+            self._home_title_lbl.setText("拖入 PDF 或图片，直接提取纯文字")
+            self._home_sub_lbl.setText("跳过表格结构直接识别文字 · 支持粘贴截图、拖入图片或打开 PDF 当前页")
+            self._home_foot_lbl.setText("原图对照 · 支持直接编辑、复制选中或一键复制全部纯文字 · 全程本地离线运行")
+        else:
+            self._home_title_lbl.setText("拖入 PDF 或图片，自动识别整张表格")
+            self._home_sub_lbl.setText("支持 PDF、PNG、JPG、BMP、WebP，或直接按 Ctrl+V 粘贴微信截图")
+            self._home_foot_lbl.setText("无需手动框选 · 识别后可直接编辑、按列复制或导出 Excel · 全程本地离线运行")
+
+        self._right_stack.setCurrentIndex(1 if is_text else 0)
+        self._copy_all_btn.setVisible(not is_text)
+        self._export_btn.setVisible(not is_text)
+        self._copy_text_sel_btn.setVisible(is_text)
+        self._copy_text_all_btn.setVisible(is_text)
+
+    def _clear_all_results(self) -> None:
+        self._doc = None
+        self._text_doc = None
+        self._last_manual_roi = None
+        self._last_error_msg = None
+        self._manual_roi_btn.setChecked(False)
+        self._table_pane.clear_table()
+        self._text_pane.clear_text()
+        self._canvas.set_table_bbox(None)
+        self._canvas.highlight_cell_bbox(None)
+
+    def set_mode(self, mode: str, *, auto_recognize: bool = True) -> bool:
+        """在表格识别（默认）与纯文字提取间切换；已编辑内容切换前必须确认。"""
+        if mode not in (MODE_TABLE, MODE_TEXT):
+            raise ValueError(f"不支持的识别模式：{mode}")
+        if self._closing:
+            self._sync_mode_ui()
+            return False
+        if mode == self._mode:
+            self._sync_mode_ui()
+            return True
+        if self._source is not None and not self._confirm_discard_edits_if_needed():
+            self._sync_mode_ui()
+            return False
+
+        self.cancel_recognition()
+        self._mode = mode
+        self._clear_all_results()
+        self._sync_mode_ui()
+        self._refresh_banners_and_controls()
+
+        if self._source is not None and auto_recognize:
+            self.start_recognition(manual_roi=None)
+        elif self._source is None:
+            tip = "已切换到纯文字提取模式，可粘贴截图、拖入图片或打开文件" if mode == MODE_TEXT else "已切换到表格识别模式"
+            self._show_status(tip)
+        return True
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape and self._manual_roi_btn.isChecked():
@@ -437,13 +584,22 @@ class ColumnOcrWindow(QMainWindow):
         if path_str:
             self.load_file(Path(path_str))
 
+    def _has_unsaved_edits(self) -> bool:
+        table_dirty = self._doc is not None and self._doc.has_unsaved_edits()
+        text_dirty = self._text_doc is not None and self._text_doc.has_unsaved_edits()
+        return table_dirty or text_dirty
+
     def _confirm_discard_edits_if_needed(self) -> bool:
-        if self._doc is None or not self._doc.has_unsaved_edits():
+        if not self._has_unsaved_edits():
             return True
+        if self._text_doc is not None and self._text_doc.has_unsaved_edits():
+            msg = "当前纯文字内容有尚未复制的手动修改，继续操作将丢失这些修改，是否继续？"
+        else:
+            msg = "当前表格有尚未导出或复制的手动修改，继续操作将丢失这些修改，是否继续？"
         ans = QMessageBox.warning(
             self,
             "未保存的修改",
-            "当前表格有尚未导出或复制的手动修改，继续操作将丢失这些修改，是否继续？",
+            msg,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -519,10 +675,8 @@ class ColumnOcrWindow(QMainWindow):
 
     def _apply_loaded_source(self, *, auto_recognize: bool) -> None:
         assert self._source is not None
-        self._doc = None
-        self._last_manual_roi = None
-        self._manual_roi_btn.setChecked(False)
-        self._table_pane.clear_table()
+        self._clear_all_results()
+        self._sync_mode_ui()
 
         self._stack.setCurrentIndex(1)
         self._canvas.set_pixmap(bgr_to_qpixmap(self._source.image_bgr))
@@ -553,6 +707,7 @@ class ColumnOcrWindow(QMainWindow):
         tid = self._task_seq
         self._current_task_id = tid
         self._is_running = True
+        self._last_error_msg = None
         self._last_manual_roi = list(manual_roi) if manual_roi is not None else None
 
         req = RecognitionRequest(
@@ -561,6 +716,7 @@ class ColumnOcrWindow(QMainWindow):
             page_index=self._source.page_index,
             image_bgr=self._source.image_bgr,
             manual_roi=self._last_manual_roi,
+            mode=self._mode,
         )
         worker = RecognitionWorker(req, self._engine, self._engine_lock, parent=self)
         worker.progress.connect(self._on_worker_progress)
@@ -570,9 +726,12 @@ class ColumnOcrWindow(QMainWindow):
         worker.finished.connect(self._on_worker_finished, Qt.ConnectionType.QueuedConnection)
 
         self._active_worker = worker
-        self._progress_lbl.setText("正在自动识别表格，请稍候...")
+        if self._mode == MODE_TEXT:
+            self._progress_lbl.setText("正在直接提取纯文字，请稍候...")
+        else:
+            self._progress_lbl.setText("正在自动识别表格，请稍候...")
         self._progress_row.setVisible(True)
-        self._refresh_controls()
+        self._refresh_banners_and_controls()
         worker.start()
         return True
 
@@ -636,7 +795,8 @@ class ColumnOcrWindow(QMainWindow):
         if checked:
             if self._toggle_preview_btn.isChecked():
                 self._toggle_preview_btn.setChecked(False)
-            self._show_status("请在左侧原图上按住左键拖选表格区域（按 Esc 取消）")
+            target = "文字" if self._mode == MODE_TEXT else "表格"
+            self._show_status(f"请在左侧原图上按住左键拖选需要识别的{target}区域（按 Esc 取消）")
 
     def _on_roi_mode_exited(self) -> None:
         self._manual_roi_btn.blockSignals(True)
@@ -658,11 +818,37 @@ class ColumnOcrWindow(QMainWindow):
             return
         self._progress_lbl.setText(msg)
 
-    def _on_worker_succeeded(self, task_id: int, doc: TableDocument) -> None:
+    def _on_worker_succeeded(self, task_id: int, doc: object) -> None:
         if self._closing or task_id != self._current_task_id or self._source is None:
+            return
+        if self._mode == MODE_TEXT:
+            if not isinstance(doc, TextDocument):
+                return
+            self._is_running = False
+            self._progress_row.setVisible(False)
+            self._last_error_msg = None
+            self._doc = None
+            self._table_pane.clear_table()
+            self._canvas.set_table_bbox(None)
+            self._canvas.highlight_cell_bbox(None)
+            self._text_doc = doc
+            self._text_pane.load_document(doc)
+            self._refresh_banners_and_controls()
+            if doc.char_count == 0:
+                self._show_status("未识别到文字，可对照原图直接编辑或使用「手动框选」重试")
+            else:
+                self._show_status(
+                    f"文字提取完成，共 {doc.line_count} 行 / {doc.char_count} 字（耗时 {doc.elapsed_sec:.1f} 秒）"
+                )
+            return
+
+        if not isinstance(doc, TableDocument):
             return
         self._is_running = False
         self._progress_row.setVisible(False)
+        self._last_error_msg = None
+        self._text_doc = None
+        self._text_pane.clear_text()
         self._doc = doc
         self._canvas.set_table_bbox(doc.table_bbox)
         self._table_pane.load_document(doc, self._source.image_bgr)
@@ -674,8 +860,18 @@ class ColumnOcrWindow(QMainWindow):
             return
         self._is_running = False
         self._progress_row.setVisible(False)
-        self._refresh_controls()
-        QMessageBox.warning(self, "识别未完成", f"处理过程中遇到问题：{err_msg}")
+        self._last_error_msg = err_msg
+        if self._mode == MODE_TEXT:
+            self._text_doc = None
+            self._text_pane.clear_text()
+            self._show_status(f"纯文字提取未完成：{err_msg}")
+        else:
+            self._doc = None
+            self._table_pane.clear_table()
+            self._canvas.set_table_bbox(None)
+            self._canvas.highlight_cell_bbox(None)
+            self._show_status(f"表格识别未完成，可在同一原图切换提取纯文字：{err_msg}")
+        self._refresh_banners_and_controls()
 
     def _on_worker_cancelled(self, task_id: int) -> None:
         if self._closing or task_id != self._current_task_id:
@@ -685,7 +881,8 @@ class ColumnOcrWindow(QMainWindow):
         self._refresh_controls()
 
     def _on_cell_focused(self, bbox: Optional[list[int]]) -> None:
-        self._canvas.highlight_cell_bbox(bbox, center_on=True)
+        if self._mode == MODE_TABLE:
+            self._canvas.highlight_cell_bbox(bbox, center_on=True)
 
     # ---------------- 复制、导出与状态联动 ----------------
 
@@ -693,11 +890,42 @@ class ColumnOcrWindow(QMainWindow):
         return (
             not self._closing
             and not self._is_running
+            and self._mode == MODE_TABLE
             and self._doc is not None
             and self._doc.rows_n > 0
             and self._doc.cols_n > 0
             and not self._doc.is_severely_broken
         )
+
+    def _can_copy_all_text(self) -> bool:
+        return (
+            not self._closing
+            and not self._is_running
+            and self._mode == MODE_TEXT
+            and self._text_doc is not None
+            and len(self._text_pane.current_text()) > 0
+        )
+
+    def _can_copy_text_selection(self) -> bool:
+        return (
+            not self._closing
+            and not self._is_running
+            and self._mode == MODE_TEXT
+            and self._text_doc is not None
+            and self._text_pane.has_selection()
+        )
+
+    def copy_text_selection(self, *, interactive: bool = True) -> bool:
+        if self._closing or self._is_running or self._mode != MODE_TEXT or self._text_doc is None:
+            return False
+        return self._text_pane.copy_selection(interactive=interactive)
+
+    def copy_all_text(self, *, interactive: bool = True) -> bool:
+        if not self._can_copy_all_text():
+            return False
+        ok = self._text_pane.copy_all(interactive=interactive)
+        self._refresh_controls()
+        return ok
 
     def copy_whole_table(self, *, interactive: bool = True) -> bool:
         if not self._can_output_current_doc():
@@ -761,17 +989,39 @@ class ColumnOcrWindow(QMainWindow):
         return out_path
 
     def _refresh_banners_and_controls(self) -> None:
-        doc = self._doc
         self._hint_banner.setVisible(False)
         self._info_banner.setVisible(False)
         self._error_banner.setVisible(False)
 
-        if doc is not None:
+        if self._mode == MODE_TEXT:
+            if self._last_error_msg:
+                self._error_lbl.setText(f"纯文字提取失败：{self._last_error_msg}")
+                self._err_to_text_btn.setVisible(False)
+                self._error_banner.setVisible(True)
+                self._summary_lbl.setText("")
+            elif self._text_doc is not None:
+                if self._text_doc.char_count == 0:
+                    self._info_lbl.setText("未在当前画面中识别到文字，可对照原图直接编辑或改用「手动框选」")
+                    self._info_banner.setVisible(True)
+                self._summary_lbl.setText(f"{self._text_doc.line_count} 行 · {self._text_doc.char_count} 字")
+            else:
+                self._summary_lbl.setText("")
+            self._refresh_controls()
+            return
+
+        doc = self._doc
+        if self._last_error_msg:
+            self._error_lbl.setText(f"表格识别失败：{self._last_error_msg}（可直接切换提取纯文字）")
+            self._err_to_text_btn.setVisible(self._source is not None)
+            self._error_banner.setVisible(True)
+            self._summary_lbl.setText("")
+        elif doc is not None:
             if doc.is_severely_broken:
                 msgs = friendly_structural_messages_zh(
                     [doc.structural_error] if doc.structural_error else ["no_ocr_text"]
                 )
                 self._error_lbl.setText("表格结构异常：" + "；".join(msgs))
+                self._err_to_text_btn.setVisible(self._source is not None)
                 self._error_banner.setVisible(True)
             else:
                 n_unc = doc.uncertain_cell_count
@@ -794,28 +1044,46 @@ class ColumnOcrWindow(QMainWindow):
 
     def _refresh_controls(self) -> None:
         if self._closing:
-            self._home_open_btn.setEnabled(False)
-            self._home_paste_btn.setEnabled(False)
-            self._open_btn.setEnabled(False)
-            self._paste_btn.setEnabled(False)
-            self._manual_roi_btn.setEnabled(False)
-            self._rerun_btn.setEnabled(False)
-            self._prev_page_btn.setEnabled(False)
-            self._next_page_btn.setEnabled(False)
-            self._copy_all_btn.setEnabled(False)
-            self._export_btn.setEnabled(False)
-            self._err_roi_btn.setEnabled(False)
+            for btn in (
+                self._home_open_btn,
+                self._home_paste_btn,
+                self._home_table_mode_btn,
+                self._home_text_mode_btn,
+                self._open_btn,
+                self._paste_btn,
+                self._ws_table_mode_btn,
+                self._ws_text_mode_btn,
+                self._manual_roi_btn,
+                self._rerun_btn,
+                self._prev_page_btn,
+                self._next_page_btn,
+                self._copy_all_btn,
+                self._export_btn,
+                self._copy_text_sel_btn,
+                self._copy_text_all_btn,
+                self._err_to_text_btn,
+                self._err_roi_btn,
+            ):
+                btn.setEnabled(False)
             self._table_pane.set_output_enabled(False)
             self._table_pane.setEnabled(False)
+            self._text_pane.set_output_enabled(False)
+            self._text_pane.setEnabled(False)
             return
 
         has_src = self._source is not None
         can_output = self._can_output_current_doc()
+        can_text_all = self._can_copy_all_text()
+        can_text_sel = self._can_copy_text_selection()
 
         self._home_open_btn.setEnabled(True)
         self._home_paste_btn.setEnabled(True)
+        self._home_table_mode_btn.setEnabled(True)
+        self._home_text_mode_btn.setEnabled(True)
         self._open_btn.setEnabled(True)
         self._paste_btn.setEnabled(True)
+        self._ws_table_mode_btn.setEnabled(True)
+        self._ws_text_mode_btn.setEnabled(True)
         self._rerun_btn.setEnabled(has_src)
         if self._is_running:
             self._rerun_btn.setText("取消识别")
@@ -827,11 +1095,17 @@ class ColumnOcrWindow(QMainWindow):
         self._rerun_btn.style().polish(self._rerun_btn)
 
         self._manual_roi_btn.setEnabled(has_src and not self._is_running)
+        self._err_to_text_btn.setEnabled(has_src and not self._is_running)
         self._err_roi_btn.setEnabled(has_src and not self._is_running)
         self._copy_all_btn.setEnabled(can_output)
         self._export_btn.setEnabled(can_output)
+        self._copy_text_sel_btn.setEnabled(can_text_sel)
+        self._copy_text_all_btn.setEnabled(can_text_all)
+
         self._table_pane.set_output_enabled(can_output)
         self._table_pane.setEnabled(not self._is_running)
+        self._text_pane.set_output_enabled(not self._is_running and self._mode == MODE_TEXT and self._text_doc is not None)
+        self._text_pane.setEnabled(not self._is_running)
 
     def _show_status(self, msg: str) -> None:
         self._status_lbl.setText(msg)
@@ -845,11 +1119,15 @@ class ColumnOcrWindow(QMainWindow):
                 event.accept()
             return
 
-        if not self._close_confirmed and self._doc is not None and self._doc.has_unsaved_edits():
+        if not self._close_confirmed and self._has_unsaved_edits():
+            if self._text_doc is not None and self._text_doc.has_unsaved_edits():
+                msg = "当前纯文字内容还有尚未复制的手动修改，确定要关闭窗口吗？"
+            else:
+                msg = "当前表格还有尚未导出或复制的手动修改，确定要关闭窗口吗？"
             ans = QMessageBox.warning(
                 self,
                 "未保存的修改",
-                "当前表格还有尚未导出或复制的手动修改，确定要关闭窗口吗？",
+                msg,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
