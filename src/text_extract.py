@@ -118,16 +118,7 @@ def _needs_space_between(prev_text: str, next_text: str, gap: float, ref_h: floa
     return False
 
 
-def assemble_plain_text(
-    ocr_items: list[OcrBox],
-    *,
-    bbox_offset: tuple[int, int] = (0, 0),
-) -> tuple[str, list[TextLine]]:
-    """将 OCR 文本框按基本阅读顺序（从上到下、从左到右）拼装为纯文本与行信息。"""
-    valid = [item for item in ocr_items if item.text]
-    if not valid:
-        return "", []
-
+def _group_lines(valid: list[OcrBox]) -> list[_LineCluster]:
     ordered = sorted(valid, key=lambda b: (b.cy, b.x0))
     clusters: list[_LineCluster] = []
 
@@ -153,6 +144,89 @@ def assemble_plain_text(
             clusters.append(_LineCluster(box))
 
     clusters.sort(key=lambda cl: (cl.cy, min(b.x0 for b in cl.boxes)))
+    return clusters
+
+
+def _column_order(rows: list[_LineCluster]) -> list[_LineCluster]:
+    """只对存在稳定中缝、两侧均有连续正文的区域分栏；不拆单个 OCR 框。"""
+    if len(rows) < 3:
+        return rows
+    height = max(1.0, median(row.h for row in rows))
+    left = min(box.x0 for row in rows for box in row.boxes)
+    width = max(box.x1 for row in rows for box in row.boxes) - left
+    if width < 14 * height:
+        return rows
+    # 标题、页脚等跨栏行作为边界。正文行不要求左右严格对齐。
+    pad = max(0.58 * height, width * 0.012)
+    best = None
+    best_score = 0
+    for pct in (50, 48, 52, 46, 54, 44, 56, 42, 58, 40, 60, 38, 62):
+        mid = left + width * pct / 100
+        start = 0
+        first = [None, None]
+        last = [-1, -1]
+        counts = [0, 0]
+        for i, row in enumerate(rows):
+            if any(b.x0 < mid + pad and b.x1 > mid - pad for b in row.boxes):
+                start = i + 1
+                first = [None, None]
+                last = [-1, -1]
+                counts = [0, 0]
+                continue
+            for side in (0, 1):
+                group = [b for b in row.boxes if int(b.cx >= mid) == side]
+                if not group:
+                    continue
+                if first[side] is None:
+                    first[side] = i
+                last[side] = i
+                # 短标签、编号或表格值不能单独构成正文证据。
+                if any(b.x1 - b.x0 >= width * 0.17 and
+                       sum(ch.isalpha() for ch in b.text) >= 8 for b in group):
+                    counts[side] += 1
+            if min(counts) < 2 or min(last) - max(first) < 2:
+                continue
+            score = min(counts) * 2 + sum(counts)
+            if score > best_score:
+                best_score = score
+                best = (start, mid, first.copy())
+    if best is None:
+        return rows
+    start, mid, first = best
+    # 不把仅在一侧出现的页眉/页码卷进正文。从左右都出现的位置向两端找。
+    a = max(first)
+    while a > start and rows[a].cy - rows[a - 1].cy <= 1.6 * height:
+        a -= 1
+    end = a
+    for i in range(a, len(rows)):
+        if any(b.x0 < mid + pad and b.x1 > mid - pad for b in rows[i].boxes):
+            break
+        end = i + 1
+    while end > a and len(rows[end - 1].boxes) == 1:
+        tail = rows[end - 1].boxes[0].text.strip()
+        if not tail or not all(ch in '0123456789 /-–第页共' for ch in tail):
+            break
+        end -= 1
+    result = rows[:a]
+    for side in (0, 1):
+        column = [b for row in rows[a:end] for b in row.boxes if int(b.cx >= mid) == side]
+        if len(column) < 3:
+            return rows
+        result.extend(_group_lines(column))
+    return result + rows[end:]
+
+
+def assemble_plain_text(
+    ocr_items: list[OcrBox],
+    *,
+    bbox_offset: tuple[int, int] = (0, 0),
+) -> tuple[str, list[TextLine]]:
+    """将 OCR 文本框按阅读顺序（规则双栏先左后右，其余按行）拼装为纯文本与行信息。"""
+    valid = [item for item in ocr_items if item.text]
+    if not valid:
+        return "", []
+
+    clusters = _column_order(_group_lines(valid))
 
     ox, oy = bbox_offset
     lines: list[TextLine] = []

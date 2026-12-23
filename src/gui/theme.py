@@ -61,6 +61,33 @@ QFrame#TopBar QPushButton#ModeSegBtn {
     padding: 4px 10px;
 }
 
+QFrame#PdfPageBar {
+    background-color: #F8FAFC;
+    border-bottom: 1px solid #E2E8F0;
+}
+QFrame#PdfPageBar QPushButton {
+    padding: 2px 9px;
+    font-size: 12px;
+    min-height: 18px;
+}
+QLineEdit#PageJumpInput {
+    background-color: #FFFFFF;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 5px;
+    padding: 2px 6px;
+    font-size: 12px;
+    min-height: 18px;
+}
+QLineEdit#PageJumpInput:focus {
+    border-color: #2563EB;
+}
+QLineEdit#PageJumpInput:disabled {
+    background-color: #F1F5F9;
+    color: #94A3B8;
+    border-color: #E2E8F0;
+}
+
 QFrame#NextStepBar {
     background-color: #F8FAFC;
     border-top: 1px solid #E2E8F0;
@@ -91,6 +118,12 @@ QFrame#ErrorBanner {
 QFrame#InfoBanner {
     background-color: #EFF6FF;
     border: 1px solid #BFDBFE;
+    border-radius: 6px;
+}
+
+QFrame#RoiScopeBar {
+    background-color: #FFFBEB;
+    border: 1px solid #FCD34D;
     border-radius: 6px;
 }
 
@@ -172,6 +205,23 @@ QPushButton#DangerBtn:hover {
     background-color: #B91C1C;
 }
 
+QPushButton#ConfirmRiskBtn {
+    background-color: #B45309;
+    color: #FFFFFF;
+    border: 1px solid #92400E;
+    font-weight: 700;
+    padding: 5px 14px;
+}
+QPushButton#ConfirmRiskBtn:hover {
+    background-color: #92400E;
+    border-color: #78350F;
+}
+QPushButton#ConfirmRiskBtn:disabled {
+    background-color: #FDE68A;
+    color: #92400E;
+    border-color: #FCD34D;
+}
+
 QPushButton#ColCopyBtn {
     background-color: #F8FAFC;
     color: #1E293B;
@@ -225,6 +275,14 @@ QHeaderView::section {
     border-bottom: 1px solid #CBD5E1;
     font-weight: 600;
     font-size: 12px;
+}
+QHeaderView::section:horizontal:hover {
+    background-color: #DBEAFE;
+    color: #1D4ED8;
+}
+QHeaderView::section:horizontal:pressed {
+    background-color: #BFDBFE;
+    color: #1E40AF;
 }
 QCheckBox {
     spacing: 6px;

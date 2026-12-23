@@ -566,6 +566,20 @@ def verify_full_page_integrity(
     if ty1 >= h - 3:
         edge_boxes = [b for b in inside_boxes if (h - b.y1) <= 4.0]
         if edge_boxes and not any("bottom_edge_cropped" in e for e in errors):
-            errors.append(f"table_bottom_touches_image_edge(boxes={len(edge_boxes)})")
+            last_rh = float(row_heights[-1]) if row_heights else med_rh
+            has_missing_bottom = any("recovered_missing_bottom_border" in w for w in warnings)
+            # OCR 框会延伸至完整的底线，不能据此断定文字本身已截断。
+            # 只有末行高度正常且存在真实、连续的底线，才允许降为提醒。
+            band = bgr[max(0, ys[-1] - 3):min(h, ys[-1] + 3), max(0, xs[0]):min(_w, xs[-1])]
+            closed = False
+            if band.size:
+                gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+                closed = bool(np.any(np.mean(gray < 128, axis=1) >= 0.85))
+            text_clipped = not closed and any((h - b.y1) <= 1.0 for b in edge_boxes)
+            row_shortened = last_rh < 0.72 * med_rh
+            if not has_missing_bottom and not text_clipped and not row_shortened and not errors:
+                warnings.append(f"table_bottom_touches_image_edge(boxes={len(edge_boxes)})")
+            else:
+                errors.append(f"table_bottom_touches_image_edge(boxes={len(edge_boxes)})")
 
     return sorted(set(warnings)), ("; ".join(sorted(set(errors))) if errors else None)

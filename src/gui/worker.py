@@ -25,6 +25,7 @@ class RecognitionRequest:
     image_bgr: np.ndarray
     manual_roi: Optional[list[int]] = None
     mode: str = MODE_TABLE
+    source_uid: int = 0
 
 
 class RecognitionWorker(QThread):

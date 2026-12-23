@@ -22,6 +22,7 @@ from src.table.engine import TableRecognitionEngine
 from src.table.native_pdf import try_extract_native_pdf_table
 from src.table.types import (
     InvalidCellContentError,
+    TableCell,
     TableDocument,
     allocate_unique_run_dir,
     export_table_xlsx,
@@ -29,6 +30,7 @@ from src.table.types import (
     read_back_xlsx,
     write_text_exclusive,
 )
+from src.table.wired_grid import WiredGridTopology, verify_full_page_integrity
 
 
 def _sha256(p: Path) -> str:
@@ -309,6 +311,140 @@ class TestV02CoreAndGuards(unittest.TestCase):
             self.assertTrue(any("\u4e00" <= ch <= "\u9fff" for ch in m))
             for forbidden in ("slanet", "opencv", "coord", "orphaned", "borderless", "med_rh"):
                 self.assertNotIn(forbidden, m.lower())
+
+    def test_05_wired_mild_bottom_edge_downgrades_while_real_crop_and_multi_errors_stay_severe(self) -> None:
+        """轻微贴边且结构完整降为提醒可复制；真实截断/漏行/人数不符/多重问题仍报严重异常并展示全部原因。"""
+        pts = np.zeros((4, 2), dtype=np.float32)
+
+        def _box(txt: str, x0: float, y0: float, x1: float, y1: float) -> OcrBox:
+            return OcrBox(txt, txt, 0.99, pts, x0, y0, x1, y1, 0.5 * (x0 + x1), 0.5 * (y0 + y1))
+
+        def _make_topo(ys: list[int], *, recovery_warnings=None, structural_errors=None) -> WiredGridTopology:
+            xs = [10, 110, 210, 310]
+            h, w = ys[-1] + 2, 330
+            zeros = np.zeros((h, w), dtype=np.uint8)
+            cells = [(r, c, r, c) for r in range(len(ys) - 1) for c in range(len(xs) - 1)]
+            return WiredGridTopology(
+                table_bbox=[xs[0], ys[0], xs[-1], ys[-1]],
+                raw_component_bbox=[xs[0], ys[0], xs[-1], ys[-1]],
+                xs=xs,
+                ys=ys,
+                cells=cells,
+                merges=[],
+                h_mask=zeros,
+                v_mask=zeros,
+                recovery_warnings=list(recovery_warnings or []),
+                structural_errors=list(structural_errors or []),
+            )
+
+        grid = [
+            ["序号", "代号", "分值"],
+            ["001", "示例甲", "95"],
+            ["002", "示例乙", "88"],
+        ]
+
+        # 1) 轻微贴边且结构完整：底边在 h-2，末行行高正常 40px，文字距底边 3px (>1px)，无其他异常 -> 降为 warning
+        ys_ok = [10, 50, 90, 130]
+        h_ok = 132
+        bgr_ok = np.full((h_ok, 330, 3), 255, dtype=np.uint8)
+        items_mild = [
+            _box("序号", 20, 20, 70, 40),
+            _box("代号", 120, 20, 170, 40),
+            _box("分值", 220, 20, 270, 40),
+            _box("001", 20, 60, 70, 80),
+            _box("示例甲", 120, 60, 180, 80),
+            _box("95", 220, 60, 260, 80),
+            _box("002", 20, 108, 70, 129),
+            _box("示例乙", 120, 108, 180, 129),
+            _box("88", 220, 108, 260, 129),
+        ]
+        warn_mild, err_mild = verify_full_page_integrity(bgr_ok, _make_topo(ys_ok), grid, items_mild, [])
+        self.assertIsNone(err_mild, "轻微贴边且结构完整应降为非阻断提示")
+        self.assertTrue(any("table_bottom_touches_image_edge" in w for w in warn_mild))
+        mild_doc = TableDocument(rows_n=3, cols_n=3, grid=grid, structural_warnings=warn_mild, structural_error=err_mild)
+        self.assertFalse(mild_doc.is_severely_broken)
+
+        # 2) 真实截断情形 A：文字紧切最底像素 (h - y1 <= 1.0) -> 仍为严重异常
+        items_clipped = list(items_mild[:-1]) + [_box("88", 220, 108, 260, 131.5)]
+        _, err_clip = verify_full_page_integrity(bgr_ok, _make_topo(ys_ok), grid, items_clipped, [])
+        self.assertIsNotNone(err_clip)
+        self.assertIn("table_bottom_touches_image_edge", err_clip or "")
+        # 完整底线 + 行高正常时，即使 OCR 框贴到图底，也只提醒。
+        closed = bgr_ok.copy()
+        closed[ys_ok[-1], 10:311] = 0
+        warn, err = verify_full_page_integrity(closed, _make_topo(ys_ok), grid, items_clipped, [])
+        self.assertIsNone(err)
+        self.assertTrue(any("table_bottom_touches_image_edge" in w for w in warn))
+
+        # 3) 真实截断情形 B：末行高度明显不足 (<0.72 * med_rh) -> 仍为严重异常
+        ys_short = [10, 50, 90, 114]  # med_rh=40, last_rh=24 < 28.8
+        bgr_short = np.full((116, 330, 3), 255, dtype=np.uint8)
+        items_short = list(items_mild[:6]) + [_box("002", 20, 96, 70, 113.5)]
+        _, err_short = verify_full_page_integrity(bgr_short, _make_topo(ys_short), grid, items_short, [])
+        self.assertIsNotNone(err_short)
+
+        # 4) 多重严重问题（表头声明人数不符 + 表外漏行 + 贴边）-> 全部原因保留并转为独立中文说明
+        grid_mismatch = [
+            ["示例名单（共5人）", "", ""],
+            ["序号", "代号", "分值"],
+            ["001", "示例甲", "95"],
+            ["002", "示例乙", "88"],
+        ]
+        ys_multi = [10, 50, 90, 130, 170]
+        bgr_multi = np.full((220, 330, 3), 255, dtype=np.uint8)
+        topo_multi = _make_topo(
+            ys_multi,
+            structural_errors=["bottom_edge_cropped_near_text(ext_px=20,med_rh=40.0)"],
+        )
+        items_multi = [
+            _box("示例名单（共5人）", 20, 20, 180, 40),
+            _box("序号", 20, 60, 70, 80),
+            _box("代号", 120, 60, 170, 80),
+            _box("分值", 220, 60, 270, 80),
+            _box("001", 20, 100, 70, 120),
+            _box("示例甲", 120, 100, 180, 120),
+            _box("95", 220, 100, 260, 120),
+            _box("002", 20, 140, 70, 160),
+            _box("示例乙", 120, 140, 180, 160),
+            _box("88", 220, 140, 260, 160),
+            # 表底遗漏对齐数据行
+            _box("003", 20, 185, 70, 205),
+            _box("示例丙", 120, 185, 180, 205),
+        ]
+        # 模拟表外文字墨迹，避免空白测试背景被当成浅水印。
+        bgr_multi[190:195, 26:60] = 0
+        bgr_multi[190:195, 126:170] = 0
+        _, err_multi = verify_full_page_integrity(bgr_multi, topo_multi, grid_mismatch, items_multi, [])
+        self.assertIsNotNone(err_multi)
+        assert err_multi is not None
+        self.assertIn("bottom_edge_cropped_near_text", err_multi)
+        self.assertIn("orphaned_aligned_row_below_table", err_multi)
+        self.assertIn("header_declared_count_mismatch", err_multi)
+        zh_msgs = friendly_structural_messages_zh([err_multi])
+        self.assertEqual(len(zh_msgs), 3)
+
+    def test_06_table_document_usable_table_and_uncertain_restore(self) -> None:
+        """空表/全空白表不视为可用表；修改并恢复疑点单元格后正确还原疑点标记。"""
+        empty_0 = TableDocument(rows_n=0, cols_n=0, grid=[])
+        blank_2x2 = TableDocument(rows_n=2, cols_n=2, grid=[["", "  "], ["", ""]])
+        self.assertFalse(empty_0.has_usable_table)
+        self.assertFalse(blank_2x2.has_usable_table)
+
+        cell = TableCell(r0=1, c0=1, text="甲项", raw_text="甲项", confidence=0.6, uncertain=False)
+        doc = TableDocument(rows_n=2, cols_n=2, grid=[["列1", "列2"], ["001", "甲项"]], cells=[cell])
+        # 模拟构造后再标疑点（如外部标黄）
+        cell.uncertain = True
+        self.assertTrue(doc.has_usable_table)
+        self.assertEqual(doc.uncertain_cell_count, 1)
+
+        doc.edit_cell(1, 1, "已修改")
+        self.assertFalse(cell.uncertain)
+        self.assertEqual(doc.uncertain_cell_count, 0)
+
+        doc.reset_cell(1, 1)
+        self.assertEqual(doc.grid[1][1], "甲项")
+        self.assertTrue(cell.uncertain)
+        self.assertEqual(doc.uncertain_cell_count, 1)
 
 
 if __name__ == "__main__":

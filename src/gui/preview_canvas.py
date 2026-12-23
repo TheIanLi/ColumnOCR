@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
+from PySide6.QtGui import QBrush, QColor, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsScene, QGraphicsView
 
 
@@ -15,6 +15,8 @@ class PreviewCanvas(QGraphicsView):
 
     manualRoiSelected = Signal(object)  # [x0, y0, x1, y1] 原图像素坐标
     roiModeExited = Signal()
+    roiTooSmall = Signal(int, int)
+    roiCancelled = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -30,11 +32,13 @@ class PreviewCanvas(QGraphicsView):
 
         self._pixmap_item: Optional[QGraphicsPixmapItem] = None
         self._table_box_item: Optional[QGraphicsRectItem] = None
+        self._active_roi_item: Optional[QGraphicsRectItem] = None
         self._focus_box_item: Optional[QGraphicsRectItem] = None
         self._roi_rect_item: Optional[QGraphicsRectItem] = None
 
         self._img_w = 0
         self._img_h = 0
+        self._active_roi: Optional[list[int]] = None
         self._roi_mode = False
         self._dragging_roi = False
         self._roi_origin: Optional[QPointF] = None
@@ -43,11 +47,17 @@ class PreviewCanvas(QGraphicsView):
     def image_size(self) -> tuple[int, int]:
         return self._img_w, self._img_h
 
+    @property
+    def active_roi(self) -> Optional[list[int]]:
+        return list(self._active_roi) if self._active_roi is not None else None
+
     def set_pixmap(self, pixmap: QPixmap) -> None:
         self._scene.clear()
         self._table_box_item = None
+        self._active_roi_item = None
         self._focus_box_item = None
         self._roi_rect_item = None
+        self._active_roi = None
 
         self._pixmap_item = self._scene.addPixmap(pixmap)
         self._img_w = pixmap.width()
@@ -61,8 +71,10 @@ class PreviewCanvas(QGraphicsView):
         self._scene.clear()
         self._pixmap_item = None
         self._table_box_item = None
+        self._active_roi_item = None
         self._focus_box_item = None
         self._roi_rect_item = None
+        self._active_roi = None
         self._img_w = 0
         self._img_h = 0
         self._scene.setSceneRect(0, 0, 0, 0)
@@ -97,6 +109,25 @@ class PreviewCanvas(QGraphicsView):
             QBrush(QColor(22, 163, 74, 14)),
         )
         self._table_box_item.setZValue(5)
+
+    def set_active_roi(self, roi: Optional[list[int]]) -> None:
+        """在原图上持久显示或清除当前生效的局部框选范围框。"""
+        if self._active_roi_item is not None:
+            self._scene.removeItem(self._active_roi_item)
+            self._active_roi_item = None
+        if roi is None or len(roi) != 4 or self._pixmap_item is None:
+            self._active_roi = None
+            return
+        x0, y0, x1, y1 = [int(v) for v in roi]
+        self._active_roi = [x0, y0, x1, y1]
+        pen = QPen(QColor("#D97706"), 2.4, Qt.PenStyle.DashLine)
+        pen.setCosmetic(True)
+        self._active_roi_item = self._scene.addRect(
+            QRectF(x0, y0, max(1, x1 - x0), max(1, y1 - y0)),
+            pen,
+            QBrush(QColor(217, 119, 6, 18)),
+        )
+        self._active_roi_item.setZValue(8)
 
     def highlight_cell_bbox(self, bbox: Optional[list[int]], center_on: bool = True) -> None:
         if self._focus_box_item is not None:
@@ -172,9 +203,21 @@ class PreviewCanvas(QGraphicsView):
             return
         super().mouseMoveEvent(event)
 
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._roi_mode:
+            self.set_roi_mode(False)
+            self.roiModeExited.emit()
+            self.roiCancelled.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if self._dragging_roi and event.button() == Qt.MouseButton.LeftButton and self._roi_rect_item is not None:
             self._dragging_roi = False
+            if self._roi_origin is not None:
+                pt = self._clamp_scene_pt(self.mapToScene(event.position().toPoint()))
+                self._roi_rect_item.setRect(QRectF(self._roi_origin, pt).normalized())
             rect = self._roi_rect_item.rect().normalized()
             if rect.width() >= 24 and rect.height() >= 24:
                 roi = [
@@ -188,6 +231,7 @@ class PreviewCanvas(QGraphicsView):
                 self.manualRoiSelected.emit(roi)
             else:
                 self.clear_manual_roi_rect()
+                self.roiTooSmall.emit(int(round(rect.width())), int(round(rect.height())))
             event.accept()
             return
         super().mouseReleaseEvent(event)

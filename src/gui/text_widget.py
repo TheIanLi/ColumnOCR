@@ -5,8 +5,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import QEvent, Signal
-from PySide6.QtGui import QKeyEvent, QKeySequence
+from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtGui import QKeyEvent, QKeySequence, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -27,6 +27,8 @@ class EditableTextPane(QWidget):
     copyFeedback = Signal(str)
     documentEdited = Signal()
     selectionChangedState = Signal(bool)
+    partialCopied = Signal()
+    fullSaved = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -53,7 +55,8 @@ class EditableTextPane(QWidget):
 
         self._reset_btn = QPushButton("恢复原文")
         self._reset_btn.setVisible(False)
-        self._reset_btn.setToolTip("放弃当前手动修改，恢复本次 OCR 原始提取结果")
+        self._reset_btn.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
+        self._reset_btn.setToolTip("放弃当前手动修改，恢复本次 OCR 原始提取结果（恢复后可按 Ctrl+Z 撤销）")
         self._reset_btn.clicked.connect(lambda _checked=False: self.reset_to_original())
         bl.addWidget(self._reset_btn)
 
@@ -88,6 +91,36 @@ class EditableTextPane(QWidget):
     def can_copy_selection(self) -> bool:
         return self._output_allowed and self._doc is not None and self.has_selection()
 
+    def can_undo(self) -> bool:
+        return (
+            self.isEnabled()
+            and self._output_allowed
+            and self._doc is not None
+            and not self._editor.isReadOnly()
+            and self._editor.document().isUndoAvailable()
+        )
+
+    def can_redo(self) -> bool:
+        return (
+            self.isEnabled()
+            and self._output_allowed
+            and self._doc is not None
+            and not self._editor.isReadOnly()
+            and self._editor.document().isRedoAvailable()
+        )
+
+    def undo(self) -> bool:
+        if not self.can_undo():
+            return False
+        self._editor.undo()
+        return True
+
+    def redo(self) -> bool:
+        if not self.can_redo():
+            return False
+        self._editor.redo()
+        return True
+
     def set_output_enabled(self, enabled: bool) -> None:
         self._output_allowed = bool(enabled)
         self._refresh_controls()
@@ -111,16 +144,34 @@ class EditableTextPane(QWidget):
         self._refresh_controls()
         self.selectionChangedState.emit(self.has_selection())
 
-    def reset_to_original(self) -> None:
-        if self._doc is None:
-            return
-        orig = self._doc.reset_text()
-        self._populating = True
-        self._editor.setPlainText(orig)
-        self._populating = False
+    def reset_to_original(self, *, interactive: bool = True) -> bool:
+        if self._doc is None or not self._doc.is_edited:
+            return False
+        if interactive:
+            ans = QMessageBox.warning(
+                self,
+                "确认恢复原文",
+                "将把当前纯文字恢复为本次识别的原始结果，当前手动修改会被替换（恢复后仍可按 Ctrl+Z 撤销）。\n\n"
+                "是否确认恢复原文？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return False
+        orig = self._doc.original_text if self._doc.original_text is not None else ""
+        # 使用 QTextCursor 原子编辑块替换全文，保留 QPlainTextEdit 原生撤销/重做栈（支持 Ctrl+Z 撤回恢复）
+        cursor = self._editor.textCursor()
+        cursor.beginEditBlock()
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.insertText(orig)
+        cursor.endEditBlock()
+        self._editor.setTextCursor(cursor)
+        self._doc.set_text(self._editor.toPlainText())
         self._update_header_info()
         self._refresh_controls()
-        self.documentEdited.emit()
+        self._editor.setFocus()
+        self.copyFeedback.emit("已恢复识别原文，可随时按 Ctrl+Z 撤销恢复")
+        return True
 
     def _write_clipboard_text(self, text: str) -> bool:
         try:
@@ -133,7 +184,7 @@ class EditableTextPane(QWidget):
             return False
 
     def copy_selection(self, *, interactive: bool = True) -> bool:
-        """复制当前选中的纯文本（将 Qt 段落分隔符还原为标准换行符）。"""
+        """复制当前选中的纯文本（将 Qt 段落分隔符还原为标准换行符，不清除未保存标志）。"""
         if not self._output_allowed or self._doc is None:
             return False
         cursor = self._editor.textCursor()
@@ -145,7 +196,10 @@ class EditableTextPane(QWidget):
             if interactive:
                 QMessageBox.warning(self, "复制失败", "剪贴板可能被其他程序占用，请稍后重试。")
             return False
-        self.copyFeedback.emit(f"已复制选中文字（{len(selected)} 字）")
+        suffix = "（仅复制选中片段，完整修改请点击「复制全部」）" if self._doc.has_unsaved_edits() else ""
+        if self._doc.has_unsaved_edits():
+            self.partialCopied.emit()
+        self.copyFeedback.emit(f"已复制选中文字（{len(selected)} 字）{suffix}")
         return True
 
     def copy_all(self, *, interactive: bool = True) -> bool:
@@ -160,6 +214,7 @@ class EditableTextPane(QWidget):
                 QMessageBox.warning(self, "复制失败", "剪贴板可能被其他程序占用，请稍后重试。")
             return False
         self._doc.mark_saved()
+        self.fullSaved.emit()
         self._update_header_info()
         self.copyFeedback.emit(f"已复制全部文字（{self._doc.line_count} 行，{len(payload)} 字）")
         return True
@@ -171,6 +226,16 @@ class EditableTextPane(QWidget):
                 if self.has_selection():
                     self.copy_selection(interactive=True)
                 return True
+            if not self._editor.isReadOnly():
+                mods = ke.modifiers()
+                if ke.matches(QKeySequence.StandardKey.Redo) or (
+                    ke.key() == Qt.Key.Key_Y and mods == Qt.KeyboardModifier.ControlModifier
+                ) or (
+                    ke.key() == Qt.Key.Key_Z
+                    and mods == (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+                ):
+                    self._editor.redo()
+                    return True
         return super().eventFilter(obj, event)
 
     def _on_text_changed(self) -> None:
@@ -200,4 +265,11 @@ class EditableTextPane(QWidget):
 
     def _refresh_controls(self) -> None:
         self._editor.setReadOnly(not self._output_allowed)
-        self._reset_btn.setEnabled(self._output_allowed and self._doc is not None and self._doc.is_edited)
+        can_reset = self._output_allowed and self._doc is not None and self._doc.is_edited
+        self._reset_btn.setEnabled(can_reset)
+        if not self._output_allowed:
+            self._reset_btn.setToolTip("正在识别或处理中，请稍候")
+        elif self._doc is None or not self._doc.is_edited:
+            self._reset_btn.setToolTip("当前内容与识别原文一致，无需恢复")
+        else:
+            self._reset_btn.setToolTip("放弃当前手动修改，恢复本次 OCR 原始提取结果（恢复后可按 Ctrl+Z 撤销）")

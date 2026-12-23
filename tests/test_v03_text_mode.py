@@ -22,6 +22,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QDropEvent, QImage, QTextCursor
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox, QPushButton
 
 from src.gui.main_window import ColumnOcrWindow
@@ -228,6 +229,26 @@ class TestV03TextMode(unittest.TestCase):
         self.assertEqual(empty_doc.reset_text(), "")
         self.assertFalse(empty_doc.is_edited)
 
+    def test_13_two_columns_and_numbered_list(self) -> None:
+        pairs = []
+        for i in range(4):
+            y = 90 + 40 * i
+            pairs.extend([_make_box(f"左侧正文这是第{i}段内容", 10, y, 360, y+22),
+                          _make_box(f"右侧正文这是第{i}段内容", 460, y+3, 810, y+25)])
+        boxes = [_make_box("跨栏标题", 10, 5, 810, 30), *pairs,
+                 _make_box("3/16", 750, 290, 810, 310)]
+        text, lines = assemble_plain_text(boxes[::-1], bbox_offset=(5, 7))
+        self.assertEqual(text.splitlines(), [boxes[0].text] + [b.text for b in pairs[::2]+pairs[1::2]] + ["3/16"])
+        self.assertEqual(lines[5].bbox, [465, 100, 815, 122])
+        self.assertEqual(sum(line.box_count for line in lines), len(boxes))
+        ids = [_make_box(f"{i:04d}", 460, 90+40*i, 540, 112+40*i) for i in range(4)]
+        text, lines = assemble_plain_text(pairs[::2]+ids)
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(all(row.text.endswith(ids[i].text) for i, row in enumerate(lines)))
+        # 穿过中缝的正文不可被切断或重排。
+        joined = [_make_box("一整行从左一直写到右边", 10, 90+40*i, 810, 112+40*i) for i in range(4)]
+        self.assertEqual(assemble_plain_text(joined)[0], "\n".join(b.text for b in joined))
+
     def test_02_engine_recognize_text_skips_table_structure_and_supports_roi_and_cancel(self) -> None:
         """文字模式直接调用 OCR，跳过表格结构检测且绝不加载表格 DL 模型。"""
 
@@ -326,7 +347,7 @@ class TestV03TextMode(unittest.TestCase):
     def test_04_table_failure_switches_to_text_on_same_original_image(self) -> None:
         """表格识别失败（严重结构异常或异常抛出）后，可在同一原图直接切换提取纯文字。"""
         table_outcomes = [
-            lambda: _make_table_doc(tag="损坏", structural_error="borderless_no_valid_table"),
+            lambda: TableDocument(rows_n=0, cols_n=0, grid=[], structural_error="borderless_no_valid_table"),
             lambda: (_ for _ in ()).throw(RuntimeError("模拟表格结构模型不可用")),
         ]
         engine = _DualModeFakeEngine(
@@ -367,7 +388,8 @@ class TestV03TextMode(unittest.TestCase):
             self.assertEqual(win.mode, MODE_TEXT)
             self.assertIs(win._source, orig_source)
             self.assertTrue(win._error_banner.isHidden())
-            self.assertEqual(win._text_pane.current_text(), "Fallback Text 2\nCode: 0007")
+            self.assertEqual(len(engine.text_calls), 1, "同原图切回已有纯文字结果不得重复识别")
+            self.assertEqual(win._text_pane.current_text(), "Fallback Text 1\nCode: 0007")
         finally:
             win.close()
             _pump_until(lambda: not win._all_workers())
@@ -410,17 +432,6 @@ class TestV03TextMode(unittest.TestCase):
                 self.assertNotIn("\u2029", fake_cb.text())
                 self.assertTrue(win._text_doc.has_unsaved_edits())
 
-                # 未复制全部时切换表格模式 -> 弹窗确认，拒绝时保持在文字模式且保留编辑
-                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_warn:
-                    win._ws_table_mode_btn.click()
-                    self.app.processEvents()
-                    self.assertEqual(mock_warn.call_count, 1)
-                self.assertEqual(win.mode, MODE_TEXT)
-                self.assertTrue(win._ws_text_mode_btn.isChecked())
-                self.assertFalse(win._ws_table_mode_btn.isChecked())
-                self.assertEqual(win._text_pane.current_text(), edited_text)
-                self.assertEqual(len(engine.table_calls), 0)
-
                 # 未复制全部时点击重新识别 / 手动框选 / 导入新图 / 关闭窗口 -> 拒绝时均保留编辑
                 with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_warn:
                     win._rerun_btn.click()
@@ -438,39 +449,58 @@ class TestV03TextMode(unittest.TestCase):
                 self.assertEqual(fake_cb.text(), edited_text)
                 self.assertFalse(win._text_doc.has_unsaved_edits())
 
-                # 再次编辑后确认放弃 -> 切到表格模式
-                win._text_pane.editor.setPlainText(edited_text + "\n追加行")
+                # RC4：同源同页再次编辑后切换表格模式 -> 保留纯文字修改且不弹窗，表格首次识别
+                edited_more = edited_text + "\n追加行"
+                win._text_pane.editor.setPlainText(edited_more)
                 self.app.processEvents()
                 self.assertTrue(win._text_doc.has_unsaved_edits())
-                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes) as mock_warn:
+                with patch.object(QMessageBox, "warning") as mock_warn:
                     win._ws_table_mode_btn.click()
-                    self.assertEqual(mock_warn.call_count, 1)
+                    self.assertEqual(mock_warn.call_count, 0)
                 self.assertTrue(_pump_until(lambda: win._doc is not None and not win._is_running))
                 self.assertEqual(win.mode, MODE_TABLE)
                 self.assertIsNone(win._text_doc)
+                self.assertEqual(len(engine.table_calls), 1)
 
-                # 表格模式下编辑单元格 -> 切换纯文字模式拒绝时不得静默丢失表格编辑
+                # 当前在表格模式未改，但已保留的纯文字有未保存修改 -> 换图/返回首页/关闭仍弹窗保护，拒绝不丢
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_guard:
+                    self.assertFalse(win.load_bgr_image(_fake_image(200), display_name="新图2.png"))
+                    self.assertFalse(win.return_to_home())
+                    self.assertFalse(win.close())
+                    self.assertEqual(mock_guard.call_count, 3)
+
+                # 表格模式下编辑单元格 -> 切回纯文字不弹窗、不重复识别、保留文字修改；再切回表格也不重复识别且保留表格修改
                 item = win._table_pane.table.item(1, 1)
                 assert item is not None
                 item.setText("表格手工修订")
                 self.app.processEvents()
                 assert win._doc is not None
                 self.assertTrue(win._doc.has_unsaved_edits())
-                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_warn:
+                with patch.object(QMessageBox, "warning") as mock_warn:
                     win._ws_text_mode_btn.click()
                     self.app.processEvents()
-                    self.assertEqual(mock_warn.call_count, 1)
-                self.assertEqual(win.mode, MODE_TABLE)
-                self.assertTrue(win._ws_table_mode_btn.isChecked())
-                self.assertEqual(win._doc.grid[1][1], "表格手工修订")
-
-                # 确认放弃后切回纯文字
-                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes) as mock_warn:
-                    win._ws_text_mode_btn.click()
-                    self.assertEqual(mock_warn.call_count, 1)
-                self.assertTrue(_pump_until(lambda: win._text_doc is not None and not win._is_running))
+                    self.assertEqual(mock_warn.call_count, 0)
                 self.assertEqual(win.mode, MODE_TEXT)
                 self.assertIsNone(win._doc)
+                self.assertEqual(len(engine.text_calls), 1)
+                self.assertEqual(win._text_pane.current_text(), edited_more)
+
+                with patch.object(QMessageBox, "warning") as mock_warn:
+                    win._ws_table_mode_btn.click()
+                    self.app.processEvents()
+                    self.assertEqual(mock_warn.call_count, 0)
+                self.assertEqual(win.mode, MODE_TABLE)
+                self.assertEqual(len(engine.table_calls), 1)
+                self.assertEqual(win._doc.grid[1][1], "表格手工修订")
+
+                # 两模式均有未保存修改时返回首页被拒 -> 提示包含两模式，且两模式均不丢
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_both:
+                    self.assertFalse(win.return_to_home())
+                    self.assertEqual(mock_both.call_count, 1)
+                    self.assertIn("表格模式", mock_both.call_args.args[2])
+                    self.assertIn("纯文字模式", mock_both.call_args.args[2])
+                self.assertEqual(win._doc.grid[1][1], "表格手工修订")
+                self.assertEqual(win._text_pane.current_text(), edited_more)
             finally:
                 with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
                     win.close()
@@ -899,6 +929,261 @@ print(f"OK text_close ticks={len(ticks)}")
                     self.assertEqual(len(engine.text_calls), 2)
                     self.assertFalse(win._next_step_bar.isHidden())
             finally:
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
+                    win.close()
+                _pump_until(lambda: not win._all_workers())
+
+    def test_11_text_mode_native_undo_redo_reset_confirm_and_incomplete_save_prompt(self) -> None:
+        """RC3 需求4：纯文字保留原生撤销重做；恢复原文弹窗防误触且可 Ctrl+Z 撤回；部分复制后未完整保存提示清晰。"""
+        fake_cb = _FakeClipboard()
+        engine = _DualModeFakeEngine(
+            text_handler=lambda idx, _roi, _cc, _prog: _make_text_doc(f"原始文本 v{idx}\n编号：00123"),
+        )
+        with patch.object(QApplication, "clipboard", return_value=fake_cb):
+            win = ColumnOcrWindow(engine=engine)
+            try:
+                win.set_mode(MODE_TEXT, auto_recognize=False)
+                win.load_bgr_image(_fake_image(), display_name="纯文撤销.png", auto_recognize=True)
+                self.assertTrue(_pump_until(lambda: win._text_doc is not None and not win._is_running))
+                pane = win._text_pane
+                ed = pane.editor
+                orig = "原始文本 v1\n编号：00123"
+                self.assertEqual(pane.current_text(), orig)
+
+                # 1) 原生输入与 Ctrl+Z / Ctrl+Y 撤销重做
+                ed.setFocus()
+                cur = ed.textCursor()
+                cur.movePosition(QTextCursor.MoveOperation.End)
+                ed.setTextCursor(cur)
+                ed.insertPlainText("\n手工补充行")
+                self.app.processEvents()
+                edited = orig + "\n手工补充行"
+                self.assertEqual(pane.current_text(), edited)
+                self.assertTrue(win._text_doc.is_edited)
+                self.assertFalse(pane._reset_btn.isHidden())
+
+                QTest.keyClick(ed, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+                self.app.processEvents()
+                self.assertEqual(pane.current_text(), orig)
+
+                QTest.keyClick(ed, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
+                self.app.processEvents()
+                self.assertEqual(pane.current_text(), edited)
+
+                # 2) 「恢复原文」防误触：拒绝时保留编辑；确认后恢复原文，且可按 Ctrl+Z 撤回恢复！
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_no:
+                    pane._reset_btn.click()
+                    self.app.processEvents()
+                    self.assertEqual(mock_no.call_count, 1)
+                self.assertEqual(pane.current_text(), edited)
+
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes) as mock_yes:
+                    pane._reset_btn.click()
+                    self.app.processEvents()
+                    self.assertEqual(mock_yes.call_count, 1)
+                self.assertEqual(pane.current_text(), orig)
+                self.assertFalse(win._text_doc.is_edited)
+
+                # 恢复原文后按 Ctrl+Z 可撤销恢复，回到 edited
+                QTest.keyClick(ed, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+                self.app.processEvents()
+                self.assertEqual(pane.current_text(), edited)
+                self.assertTrue(win._text_doc.is_edited)
+                self.assertTrue(win._text_doc.has_unsaved_edits())
+
+                # 3) 仅复制选中片段不清除未保存标志，并优化未完整保存提示文案
+                sel_cur = ed.textCursor()
+                sel_cur.setPosition(0)
+                sel_cur.setPosition(4, QTextCursor.MoveMode.KeepAnchor)
+                ed.setTextCursor(sel_cur)
+                self.assertTrue(win.copy_text_selection(interactive=True))
+                self.assertTrue(win._text_doc.has_unsaved_edits())
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_unsaved:
+                    self.assertFalse(win.return_to_home())
+                    self.assertEqual(mock_unsaved.call_count, 1)
+                    self.assertIn("选中片段", mock_unsaved.call_args.args[2])
+                    self.assertIn("复制全部", mock_unsaved.call_args.args[2])
+
+                # 4) 重新识别得到新结果后，原生撤销栈已清空
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
+                    self.assertTrue(win.start_recognition(manual_roi=None))
+                self.assertTrue(_pump_until(lambda: len(engine.text_calls) == 2 and not win._is_running))
+                self.assertFalse(ed.document().isUndoAvailable())
+            finally:
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
+                    win.close()
+                _pump_until(lambda: not win._all_workers())
+
+    def test_12_rc4_dual_mode_memory_preservation_roi_undo_shortcuts_and_late_isolation(self) -> None:
+        """RC4 需求1+5：同源同页双模式分别保留结果/手改/撤销/ROI/未保存标记与确认绑定，防迟到覆盖，保留 RC3 重试保护，快捷键与禁用提示一致。"""
+        fake_cb = _FakeClipboard()
+        slow_started = threading.Event()
+        slow_release = threading.Event()
+        step = {"table": "broken_ok", "text": "ok"}
+
+        def _table_handler(idx, roi, cc, prog):
+            mode = step["table"]
+            if mode == "broken_ok":
+                return _make_table_doc(tag=f"tb{idx}", structural_error="wired_grid_text_loss")
+            if mode == "fail":
+                raise RuntimeError("模拟表格重试失败")
+            if mode == "slow_late":
+                slow_started.set()
+                slow_release.wait(timeout=5.0)
+                return _make_table_doc(tag="迟到覆盖表格")
+            return _make_table_doc(tag=f"tb{idx}")
+
+        def _text_handler(idx, roi, cc, prog):
+            if step["text"] == "fail":
+                raise RuntimeError("模拟文字重试失败")
+            return _make_text_doc(f"文字版本-{idx}\n编号：00123")
+
+        engine = _DualModeFakeEngine(table_handler=_table_handler, text_handler=_text_handler)
+        with patch.object(QApplication, "clipboard", return_value=fake_cb):
+            win = ColumnOcrWindow(engine=engine)
+            try:
+                win.show()
+                # 1) 表格模式：建立带 ROI_table 的有效异常表 -> 手改 -> 确认
+                win.load_bgr_image(_fake_image(), display_name="双模式同页.png", auto_recognize=True)
+                self.assertTrue(_pump_until(lambda: win._doc is not None and not win._is_running))
+                roi_table = [12, 16, 200, 140]
+                win._canvas.manualRoiSelected.emit(roi_table)
+                self.assertTrue(_pump_until(lambda: win._last_manual_roi == roi_table and not win._is_running))
+                self.assertEqual(len(engine.table_calls), 2)
+                table_doc_ref = win._doc
+                assert table_doc_ref is not None
+
+                win._table_pane.table.item(1, 1).setText("表格独有修改")
+                self.app.processEvents()
+                win._confirm_risk_btn.click()
+                self.app.processEvents()
+                self.assertTrue(win._is_current_doc_confirmed())
+                self.assertTrue(win._table_pane.can_undo())
+
+                # 2) 切到文字模式：不弹窗；文字首次整页识别（不借用表格 ROI）；再画 ROI_text 并手改
+                with patch.object(QMessageBox, "warning") as mock_warn:
+                    self.assertTrue(win.set_mode(MODE_TEXT))
+                    self.assertEqual(mock_warn.call_count, 0)
+                self.assertTrue(_pump_until(lambda: win._text_doc is not None and not win._is_running))
+                self.assertEqual(len(engine.text_calls), 1)
+                self.assertIsNone(engine.text_calls[0]["manual_roi"])
+                self.assertIsNone(win._canvas.active_roi)
+
+                roi_text = [40, 44, 280, 190]
+                win._canvas.manualRoiSelected.emit(roi_text)
+                self.assertTrue(_pump_until(lambda: win._last_manual_roi == roi_text and not win._is_running))
+                self.assertEqual(len(engine.text_calls), 2)
+                ed = win._text_pane.editor
+                ed.setFocus()
+                cur = ed.textCursor()
+                cur.movePosition(QTextCursor.MoveOperation.End)
+                ed.setTextCursor(cur)
+                ed.insertPlainText("\n文字独有修改")
+                self.app.processEvents()
+                text_edited = win._text_pane.current_text()
+                self.assertIn("文字独有修改", text_edited)
+                self.assertTrue(win._text_pane.can_undo())
+
+                # 未选中文字时复制选中按钮禁用且有明确中文提示
+                self.assertFalse(win._copy_text_sel_btn.isEnabled())
+                self.assertIn("拖选", win._copy_text_sel_btn.toolTip())
+
+                # 3) 切回表格模式：不重复识别，保留结果/手改/撤销栈/ROI_table/确认绑定
+                self.assertTrue(win.set_mode(MODE_TABLE))
+                self.app.processEvents()
+                self.assertEqual(len(engine.table_calls), 2)
+                self.assertIs(win._doc, table_doc_ref)
+                self.assertEqual(win._doc.grid[1][1], "表格独有修改")
+                self.assertEqual(win._last_manual_roi, roi_table)
+                self.assertEqual(win._canvas.active_roi, roi_table)
+                self.assertTrue(win._table_pane.can_undo())
+                self.assertTrue(win._is_current_doc_confirmed())
+
+                # 表格撤销/重做仍有效
+                self.assertTrue(win._table_pane.undo())
+                self.assertNotEqual(win._doc.grid[1][1], "表格独有修改")
+                self.assertTrue(win._table_pane.redo())
+                self.assertEqual(win._doc.grid[1][1], "表格独有修改")
+
+                # 4) RC3 重试保护 + 不影响文字模式：表格重跑失败时保留表格一切，文字也原封不动
+                step["table"] = "fail"
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
+                    self.assertTrue(win.start_recognition(manual_roi=[20, 20, 150, 120]))
+                self.assertTrue(_pump_until(lambda: not win._is_running))
+                self.assertIs(win._doc, table_doc_ref)
+                self.assertEqual(win._doc.grid[1][1], "表格独有修改")
+                self.assertEqual(win._last_manual_roi, roi_table)
+                self.assertTrue(win._is_current_doc_confirmed())
+
+                # 5) 迟到覆盖防护：表格慢重跑进行中切去文字模式，放行旧任务绝不覆盖任何模式
+                step["table"] = "slow_late"
+                slow_started.clear()
+                slow_release.clear()
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
+                    self.assertTrue(win.start_recognition(manual_roi=None))
+                self.assertTrue(slow_started.wait(timeout=2.0))
+                self.assertTrue(win.set_mode(MODE_TEXT))
+                slow_release.set()
+                self.assertTrue(_pump_until(lambda: not win._retired_workers))
+                self.assertEqual(win.mode, MODE_TEXT)
+                self.assertEqual(len(engine.text_calls), 2, "切回文字模式不得重复识别")
+                self.assertEqual(win._text_pane.current_text(), text_edited)
+                self.assertEqual(win._last_manual_roi, roi_text)
+                self.assertEqual(win._canvas.active_roi, roi_text)
+                self.assertEqual(win._table_state.doc.grid[1][1], "表格独有修改")
+
+                # 6) 快捷键一致性：即使焦点不在纯文字编辑器（如点完工具栏按钮后），主窗口 Ctrl+Z / Ctrl+Shift+Z 仍可撤销/重做纯文字
+                win._back_home_btn.setFocus()
+                self.app.processEvents()
+                QTest.keyClick(win._back_home_btn, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+                self.app.processEvents()
+                self.assertNotIn("文字独有修改", win._text_pane.current_text())
+                QTest.keyClick(
+                    win._back_home_btn,
+                    Qt.Key.Key_Z,
+                    Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+                )
+                self.app.processEvents()
+                self.assertEqual(win._text_pane.current_text(), text_edited)
+
+                # 仅复制全部纯文字后，纯文字已干净但保留的表格仍有未保存修改 -> 关闭仍弹窗保护
+                win._copy_text_all_btn.click()
+                self.app.processEvents()
+                self.assertFalse(win._text_doc.has_unsaved_edits())
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as mock_close:
+                    self.assertFalse(win.close())
+                    self.assertEqual(mock_close.call_count, 1)
+                    self.assertIn("表格模式", mock_close.call_args.args[2])
+
+                # 7) 仅内存：返回首页清空两模式状态；重新导入后重新识别
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
+                    self.assertTrue(win.return_to_home())
+                self.assertIsNone(win._table_state.doc)
+                self.assertIsNone(win._text_state.text_doc)
+                self.assertIsNone(win._table_state.manual_roi)
+                self.assertIsNone(win._text_state.manual_roi)
+
+                # Ctrl+V 在 QLineEdit（跳页框）有焦点时粘贴文本而不触发整图粘贴
+                with tempfile.TemporaryDirectory() as td:
+                    pdf_p = Path(td) / "shortcut_2p.pdf"
+                    _make_two_page_fictional_pdf(pdf_p)
+                    step["table"] = "ok"
+                    win.set_mode(MODE_TABLE, auto_recognize=False)
+                    self.assertTrue(win.load_file(pdf_p, page_index=0, auto_recognize=True))
+                    self.assertTrue(_pump_until(lambda: win._doc is not None and not win._is_running))
+                    fake_cb.setText("2")
+                    win._page_jump_input.setFocus()
+                    win._page_jump_input.selectAll()
+                    self.app.processEvents()
+                    win._on_paste_shortcut()
+                    self.app.processEvents()
+                    self.assertEqual(win._page_jump_input.text(), "2")
+                    # Esc 退出跳页编辑并还原为当前页码 "1"
+                    QTest.keyClick(win._page_jump_input, Qt.Key.Key_Escape)
+                    self.app.processEvents()
+                    self.assertEqual(win._page_jump_input.text(), "1")
+            finally:
+                slow_release.set()
                 with patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes):
                     win.close()
                 _pump_until(lambda: not win._all_workers())

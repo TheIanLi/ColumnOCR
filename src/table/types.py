@@ -83,6 +83,7 @@ class TableCell:
     reasons: list[str] = field(default_factory=list)
     source: str = "ocr"  # "ocr" | "native_pdf" | "empty"
     edited: bool = False
+    _initial_uncertain: Optional[bool] = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -111,6 +112,13 @@ class TableDocument:
             self.original_grid = copy.deepcopy(self.grid)
         if not self._saved_grid_snapshot:
             self._saved_grid_snapshot = copy.deepcopy(self.grid)
+
+    @property
+    def has_usable_table(self) -> bool:
+        """仅当存在有效行列且至少包含一个非空单元格时返回 True。"""
+        if self.rows_n <= 0 or self.cols_n <= 0 or not self.grid:
+            return False
+        return any(bool(str(v).strip()) for row in self.grid for v in row)
 
     @property
     def is_severely_broken(self) -> bool:
@@ -146,19 +154,49 @@ class TableDocument:
         self.grid[r][c] = new_text
         cell = self.get_cell(r, c)
         if cell is not None and cell.r0 == r and cell.c0 == c:
+            if cell._initial_uncertain is None:
+                cell._initial_uncertain = cell.uncertain
             cell.text = new_text
             cell.edited = (new_text != self.original_grid[r][c])
             if cell.edited:
                 cell.uncertain = False
+            else:
+                cell.uncertain = bool(cell._initial_uncertain)
 
     def reset_cell(self, r: int, c: int) -> str:
         orig = self.original_grid[r][c]
         self.grid[r][c] = orig
         cell = self.get_cell(r, c)
         if cell is not None and cell.r0 == r and cell.c0 == c:
+            if cell._initial_uncertain is None:
+                cell._initial_uncertain = cell.uncertain
             cell.text = orig
             cell.edited = False
+            cell.uncertain = bool(cell._initial_uncertain)
         return orig
+
+    def restore_cell_state(
+        self,
+        r: int,
+        c: int,
+        text: str,
+        *,
+        uncertain: bool,
+        edited: bool,
+    ) -> None:
+        """供撤销/重做精确恢复单元格文本、编辑标记与原始疑点状态。"""
+        if r < 0 or r >= self.rows_n or c < 0 or c >= self.cols_n:
+            raise IndexError(f"单元格坐标越界: ({r}, {c})")
+        if any(ch in text for ch in ("\r", "\n", "\t")):
+            raise InvalidCellContentError("单元格内容不能包含换行符或制表符，请保持单格纯文本。")
+        self.grid[r][c] = text
+        cell = self.get_cell(r, c)
+        if cell is not None and cell.r0 == r and cell.c0 == c:
+            if cell._initial_uncertain is None:
+                cell._initial_uncertain = cell.uncertain
+            cell.text = text
+            cell.edited = bool(edited)
+            cell.uncertain = bool(uncertain)
 
     def mark_saved(self) -> None:
         self._saved_grid_snapshot = copy.deepcopy(self.grid)
@@ -439,16 +477,20 @@ def friendly_structural_messages_zh(codes: list[str]) -> list[str]:
 
 
 def _translate_single_code(code: str) -> str:
-    if code.startswith("bottom_edge_cropped_near_text") or code.startswith("table_bottom_touches_image_edge"):
+    if code.startswith("bottom_edge_cropped_near_text"):
         return "图片底部紧贴最后一行文字，可能存在裁切或漏字，请核对末行或重新拍摄/扫描"
+    if code.startswith("table_bottom_touches_image_edge"):
+        return "表格底部贴近图片边缘，请核对末行内容是否完整"
     if code.startswith("top_edge_cropped_near_text"):
         return "图片顶部紧贴表格首行，可能存在裁切，请核对首行内容"
     if code.startswith("orphaned_aligned_row_below_table"):
         return "表格底部下方仍有疑似遗漏的数据行，请核对末行或使用「手动框选」重新提取"
     if code.startswith("orphaned_aligned_row_above_table"):
         return "表格顶部上方仍有疑似遗漏的数据行，请核对首行或使用「手动框选」"
-    if code.startswith("orphaned_aligned_col_left_of_table") or code.startswith("orphaned_aligned_col_right_of_table"):
-        return "表格左右边缘外侧存在疑似遗漏的列，请检查是否缺少外框线或改用「手动框选」"
+    if code.startswith("orphaned_aligned_col_left_of_table"):
+        return "表格左侧边缘外存在疑似遗漏的列，请检查是否缺少外框线或改用「手动框选」"
+    if code.startswith("orphaned_aligned_col_right_of_table"):
+        return "表格右侧边缘外存在疑似遗漏的列，请检查是否缺少外框线或改用「手动框选」"
     if code.startswith("oversized_row_with_stacked_rows"):
         return "检测到表格内部横线缺失导致多行合并，请检查对应行是否漏切或使用「手动框选」"
     if code.startswith("header_declared_count_mismatch"):
@@ -456,8 +498,10 @@ def _translate_single_code(code: str) -> str:
         if m:
             return f"标题标注共 {m.group(1)} 行，当前识别出 {m.group(2)} 行，请核对是否有漏行或多行"
         return "标题标注总人数与实际识别行数不一致，请检查是否漏行"
-    if code.startswith("borderless_structure_disagreement") or code.startswith("borderless_cell_alignment_disagreement"):
+    if code.startswith("borderless_structure_disagreement"):
         return "无框线表格行列结构存在明显歧义，建议对照原图核对或使用「手动框选」"
+    if code.startswith("borderless_cell_alignment_disagreement"):
+        return "无框线表格单元格对齐存在明显错位风险，建议对照原图核对或使用「手动框选」"
     if code.startswith("borderless_local_cell_conflicts"):
         return "无框线表格个别单元格位置存在轻微分歧，已在浅黄色格子标出，建议核对"
     if code.startswith("slanet_text_loss") or code.startswith("wired_grid_text_loss"):
@@ -472,6 +516,8 @@ def _translate_single_code(code: str) -> str:
         return "表格部分外框线缺失，已自动补全对应行列，请重点核对边缘内容"
     if code.startswith("recovered_broken_internal_hline") or code.startswith("broken_internal_"):
         return "检测到表格内部存在断线，已尽量保留原始行列结构，建议对照原图复核"
+    if code.startswith("text_boxes_straddling_grid_lines"):
+        return "部分文字跨越了表格框线，建议核对相邻单元格内容归属"
     if code.startswith("borderless_explainable_"):
         return "无框线表格存在多行折行或跨列表头，已按原样还原，建议核对对应行"
     return "表格结构存在异常，请对照左侧原图检查或尝试「手动框选」"
